@@ -2,8 +2,6 @@ package com.mtv.browser
 
 import android.annotation.SuppressLint
 import android.app.UiModeManager
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
@@ -25,10 +23,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
@@ -36,9 +31,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import org.json.JSONArray
-import org.json.JSONObject
-import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 
 class MainActivity : AppCompatActivity() {
@@ -47,19 +39,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootLayout: FrameLayout
     private lateinit var customViewContainer: FrameLayout
     private lateinit var topBarFullscreenBtn: Button
-    private lateinit var diagTriggerBtn: Button
-    private lateinit var diagPanel: LinearLayout
-    private lateinit var diagText: EditText
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isTvMode = false
     private var isImmersionMode = false
     private var pageGeneration = 0L
-    private var currentPageUrl: String? = null
     private var documentStartSupported = false
     private var messageListenerSupported = false
-    private val playerEvents = ArrayList<JSONObject>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val targetUrl = "https://meetgo20.top/"
@@ -146,89 +133,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 앱 완성 전까지 유지하는 우측 하단 [진단] 버튼
-        diagTriggerBtn = Button(this).apply {
-            text = "진단"
-            textSize = 12f
-            setTextColor(Color.BLACK)
-            setBackgroundColor(Color.parseColor("#FACC15"))
-            setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
-            isFocusable = true
-            isFocusableInTouchMode = false
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.BOTTOM or Gravity.END
-                setMargins(0, 0, (12 * density).toInt(), (16 * density).toInt())
-            }
-            setOnClickListener {
-                runDiagDump()
-            }
-        }
-
-        diagPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F2111827"))
-            setPadding((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.65).toInt()
-            ).apply {
-                gravity = Gravity.BOTTOM
-            }
-        }
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-
-        val copyBtn = Button(this).apply {
-            text = "복사"
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("MTV_DIAG", diagText.text.toString()))
-                Toast.makeText(this@MainActivity, "진단 결과를 복사했습니다.", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        val closeBtn = Button(this).apply {
-            text = "닫기"
-            setOnClickListener {
-                diagPanel.visibility = View.GONE
-            }
-        }
-
-        actionRow.addView(copyBtn)
-        actionRow.addView(closeBtn)
-
-        diagText = EditText(this).apply {
-            setTextColor(Color.parseColor("#86EFAC"))
-            textSize = 11f
-            setBackgroundColor(Color.parseColor("#FF030712"))
-            gravity = Gravity.TOP or Gravity.START
-            isFocusable = true
-            isFocusableInTouchMode = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            ).apply {
-                topMargin = (8 * density).toInt()
-            }
-        }
-
-        diagPanel.addView(actionRow)
-        diagPanel.addView(diagText)
-
         rootLayout.addView(webView)
         rootLayout.addView(customViewContainer)
         if (isTvMode) rootLayout.addView(topBarFullscreenBtn)
-        rootLayout.addView(diagTriggerBtn)
-        rootLayout.addView(diagPanel)
 
         setContentView(rootLayout)
 
@@ -267,15 +174,12 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 pageGeneration++
-                currentPageUrl = url
                 mainHandler.removeCallbacksAndMessages(null)
-                playerEvents.clear()
                 if (isImmersionMode && !isTvMode) {
                     showSystemBars()
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
                 isImmersionMode = false
-                diagPanel.visibility = View.GONE
                 // 새 문서가 표시되기 전에 이전 문서에 UI를 삽입하지 않습니다.
                 updatePlayButtonsVisibility(url)
             }
@@ -329,8 +233,6 @@ class MainActivity : AppCompatActivity() {
                 customViewContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
                 topBarFullscreenBtn.visibility = View.GONE
-                diagTriggerBtn.visibility = View.GONE
-                diagPanel.visibility = View.GONE
                 hideSystemBars()
                 if (!isTvMode) {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -366,7 +268,6 @@ class MainActivity : AppCompatActivity() {
         val isPlay = isVodPlayUrl(url)
         val inCustomView = customView != null
         topBarFullscreenBtn.visibility = if (isTvMode && isPlay && !inCustomView && !isImmersionMode) View.VISIBLE else View.GONE
-        diagTriggerBtn.visibility = if (isPlay && !inCustomView && (!isImmersionMode || isTvMode)) View.VISIBLE else View.GONE
     }
 
     private fun triggerFullscreenFromButton() {
@@ -461,21 +362,6 @@ class MainActivity : AppCompatActivity() {
         messageListenerSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
 
         if (messageListenerSupported) {
-            WebViewCompat.addWebMessageListener(
-                webView, "MtvPlayerEvents", setOf("https://xiaoca.top")
-            ) { _, message, sourceOrigin, isMainFrame, _ ->
-                // 진단 데이터만 수신합니다. 외부 프레임에 앱 제어 권한을 제공하지 않습니다.
-                if (!isMainFrame && sourceOrigin.scheme == "https" &&
-                    sourceOrigin.host == "xiaoca.top" && isVodPlayUrl(currentPageUrl)) {
-                    val data = message.data.orEmpty()
-                    if (data.length <= 4000) {
-                        try {
-                            playerEvents.add(JSONObject(data))
-                            while (playerEvents.size > 30) playerEvents.removeAt(0)
-                        } catch (_: Exception) { }
-                    }
-                }
-            }
             WebViewCompat.addWebMessageListener(
                 webView, "MtvMenu", setOf("https://meetgo20.top")
             ) { _, message, sourceOrigin, isMainFrame, _ ->
@@ -684,8 +570,6 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()) { result ->
             if (result == "true" && generation == pageGeneration && customView == null && !isImmersionMode) {
                 isImmersionMode = true
-                diagPanel.visibility = View.GONE
-                diagTriggerBtn.visibility = View.GONE
                 hideSystemBars()
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
@@ -770,72 +654,6 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
-    private fun runDiagDump() {
-        val js = """
-            (function() {
-                var keywords = ['새로고침', '공유', '이전', '다음'];
-                var matched = [];
-                document.querySelectorAll('a,button,div,span,li,p,ul').forEach(function(el) {
-                    var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (!txt) return;
-                    var hit = keywords.some(function(k) { return txt.indexOf(k) !== -1; });
-                    if (hit && txt.length < 80) {
-                        var p = el.parentElement;
-                        matched.push({
-                            txt: txt,
-                            tag: el.tagName,
-                            cls: el.className || '',
-                            parentTag: p ? p.tagName : '',
-                            parentCls: p ? (p.className || '') : '',
-                            outer: el.outerHTML.slice(0, 260)
-                        });
-                    }
-                });
-                var iframes = Array.from(document.querySelectorAll('iframe')).map(function(f) {
-                    var r = f.getBoundingClientRect();
-                    return {
-                        id: f.id || '',
-                        cls: f.className || '',
-                        src: f.src || '',
-                        allow: f.getAttribute('allow') || '',
-                        sandbox: f.getAttribute('sandbox') || '',
-                        loading: f.getAttribute('loading') || '',
-                        referrerpolicy: f.getAttribute('referrerpolicy') || '',
-                        w: Math.round(r.width),
-                        h: Math.round(r.height),
-                        outer: f.outerHTML.slice(0, 1000)
-                    };
-                });
-                var payload = JSON.stringify({
-                    url: location.href,
-                    matchedCount: matched.length,
-                    matched: matched.slice(0, 10),
-                    iframes: iframes,
-                    menuFound: !!document.querySelector('.ewave-header__menu ul.swiper-wrapper'),
-                    fullscreenMenuPresent: !!document.getElementById('mtv-fullscreen-menu-btn'),
-                    parentVideoCount: document.querySelectorAll('video').length
-                }, null, 2);
-                return payload;
-            })();
-        """.trimIndent()
-        val generation = pageGeneration
-        webView.evaluateJavascript(js) { response ->
-            if (generation == pageGeneration) {
-                try {
-                    val raw = JSONTokener(response ?: "null").nextValue() as? String
-                    val payload = if (raw != null) JSONObject(raw) else JSONObject()
-                    payload.put("phoneDocumentStartSupported", documentStartSupported)
-                    payload.put("playerMessageListenerSupported", messageListenerSupported)
-                    payload.put("playerEvents", JSONArray(playerEvents.toList()))
-                    diagText.setText(payload.toString(2))
-                } catch (e: Exception) {
-                    diagText.setText("진단 오류: " + e.message)
-                }
-                diagPanel.visibility = View.VISIBLE
-            }
-        }
-    }
-
     private fun injectCleanupCssAndDom() {
         val phoneMenuEnabled = !isTvMode
         val js = """
@@ -885,6 +703,82 @@ class MainActivity : AppCompatActivity() {
                         }
                         #mtv-fullscreen-menu-btn:focus-visible {
                             outline: 1px solid #facc15;
+                        }
+                        .mtv-phone-menu-shell {
+                            display: grid !important;
+                            grid-template-columns: 34px minmax(0, 1fr) 34px !important;
+                            align-items: center !important;
+                            width: 100% !important;
+                            max-width: 100% !important;
+                            min-width: 0 !important;
+                            box-sizing: border-box !important;
+                            margin: 0 !important;
+                            padding: 0 !important;
+                            gap: 0 !important;
+                        }
+                        .mtv-phone-menu-shell > .ewave-header__menu {
+                            grid-column: 2 !important;
+                            grid-row: 1 !important;
+                            float: none !important;
+                            position: relative !important;
+                            inset: auto !important;
+                            width: 100% !important;
+                            min-width: 0 !important;
+                            max-width: 100% !important;
+                            box-sizing: border-box !important;
+                            margin: 0 !important;
+                            overflow-x: hidden !important;
+                        }
+                        .mtv-phone-menu-shell.mtv-phone-native-scroll > .ewave-header__menu {
+                            overflow-x: auto !important;
+                            scrollbar-width: none !important;
+                            touch-action: pan-x pan-y !important;
+                        }
+                        .mtv-phone-menu-shell.mtv-phone-native-scroll > .ewave-header__menu::-webkit-scrollbar {
+                            display: none;
+                        }
+                        .mtv-phone-menu-shell.mtv-phone-native-scroll .swiper-wrapper {
+                            width: max-content !important;
+                            min-width: 100% !important;
+                            transform: none !important;
+                        }
+                        .mtv-phone-menu-shell > .mtv-phone-menu-home,
+                        .mtv-phone-menu-shell > .mtv-phone-menu-action {
+                            display: flex !important;
+                            align-items: center !important;
+                            justify-content: center !important;
+                            grid-row: 1 !important;
+                            align-self: stretch !important;
+                            width: 34px !important;
+                            min-width: 34px !important;
+                            max-width: 34px !important;
+                            padding: 0 !important;
+                            margin: 0 !important;
+                            box-sizing: border-box !important;
+                            border: none !important;
+                            border-radius: 0 !important;
+                            background: transparent !important;
+                            line-height: 1 !important;
+                            text-decoration: none !important;
+                            font-size: 20px !important;
+                            color: #fff !important;
+                            cursor: pointer;
+                            z-index: 1;
+                        }
+                        .mtv-phone-menu-shell > .mtv-phone-menu-home {
+                            grid-column: 1 !important;
+                            font-size: 24px !important;
+                        }
+                        .mtv-phone-menu-shell > .mtv-phone-menu-action {
+                            grid-column: 3 !important;
+                        }
+                        .mtv-phone-menu-shell > #mtv-fullscreen-menu-btn {
+                            color: #facc15 !important;
+                        }
+                        .mtv-phone-menu-shell > .mtv-phone-menu-home:focus-visible,
+                        .mtv-phone-menu-shell > .mtv-phone-menu-action:focus-visible {
+                            outline: 1px solid #facc15 !important;
+                            outline-offset: -1px;
                         }
                         html.mtv-phone-immersive .ewave-header {
                             display: none !important;
@@ -999,9 +893,9 @@ class MainActivity : AppCompatActivity() {
                         menuList.appendChild(li);
                     }
                 }
-                syncSearchMenu();
+                if (!$phoneMenuEnabled) syncSearchMenu();
 
-                // 휴대폰 전용: 웹사이트 메뉴의 실제 swiper 목록에 삽입합니다.
+                // 휴대폰 전용: 가운데 기존 Swiper를 유지하고 홈/기능 버튼은 좌우에 고정합니다.
                 if ($phoneMenuEnabled && location.origin === 'https://meetgo20.top') {
                     function findPhonePlayer() {
                         var frames = Array.from(document.querySelectorAll('iframe'));
@@ -1017,62 +911,119 @@ class MainActivity : AppCompatActivity() {
                         return found || document.querySelector('.ewave-player__video video');
                     }
                     window.__mtvFindPhonePlayer = findPhonePlayer;
-                    function syncFullscreenMenu() {
-                        var list = document.querySelector('.ewave-header__menu ul.swiper-wrapper');
-                        var existing = document.getElementById('mtv-fullscreen-menu-item');
-                        var isPlay = location.pathname.indexOf('/vod/play/') !== -1;
-                        if (!isPlay || !list) {
-                            if (existing) existing.remove();
-                            return;
-                        }
-                        if (existing && existing.parentElement === list) {
-                            var currentSearch = document.getElementById('mtv-search-toggle-btn');
-                            var currentSearchItem = currentSearch && currentSearch.closest('li');
-                            if (currentSearchItem && currentSearchItem.parentElement === list &&
-                                currentSearchItem.nextSibling !== existing) {
-                                list.insertBefore(existing, currentSearchItem.nextSibling);
-                            }
-                            return;
-                        }
-                        if (existing) existing.remove();
-                        var item = document.createElement('li');
-                        item.id = 'mtv-fullscreen-menu-item';
-                        item.className = 'swiper-slide';
-                        var button = document.createElement('button');
-                        button.id = 'mtv-fullscreen-menu-btn';
-                        button.type = 'button';
-                        button.textContent = '⛶';
-                        button.title = '전체화면';
-                        button.setAttribute('aria-label', '영상 전체화면');
-                        button.onclick = function(event) {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            var player = findPhonePlayer();
-                            if (!player) return;
-                            var fallback = function() {
-                                if (window.MtvMenu) window.MtvMenu.postMessage('fullscreen-fallback');
-                            };
-                            try {
-                                // 실제 사용자의 클릭 처리 안에서 직접 호출하여 사용자 활성화를 보존합니다.
-                                var request = player.requestFullscreen || player.webkitRequestFullscreen;
-                                if (!request) { fallback(); return; }
-                                var result = request.call(player);
-                                if (result && result.catch) result.catch(fallback);
-                            } catch (e) { fallback(); }
+                    function openPhoneFullscreen(event) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        var player = findPhonePlayer();
+                        if (!player) return;
+                        var fallback = function() {
+                            if (window.MtvMenu) window.MtvMenu.postMessage('fullscreen-fallback');
                         };
-                        item.appendChild(button);
-                        var search = document.getElementById('mtv-search-toggle-btn');
-                        var searchItem = search && search.closest('li');
-                        if (searchItem && searchItem.parentElement === list) {
-                            list.insertBefore(item, searchItem.nextSibling);
-                        } else { list.appendChild(item); }
-                        // 기존 Swiper가 동적 항목의 너비를 다시 계산할 수 있도록 합니다.
-                        var container = list.parentElement;
-                        if (container && container.swiper && typeof container.swiper.update === 'function') {
-                            container.swiper.update();
+                        try {
+                            // 실제 클릭 안에서 호출하여 사용자 활성화를 보존합니다.
+                            var request = player.requestFullscreen || player.webkitRequestFullscreen;
+                            if (!request) { fallback(); return; }
+                            var result = request.call(player);
+                            if (result && result.catch) result.catch(fallback);
+                        } catch (e) { fallback(); }
+                    }
+
+                    function ensurePhoneSearchOverlay() {
+                        var overlay = document.getElementById('mtv-search-overlay');
+                        // 사이트가 검색 영역을 다시 생성하면 새 폼을 사용합니다.
+                        var searchBox = document.querySelector('.ewave-header .ewave-header__search') ||
+                                        document.querySelector('.ewave-header__search');
+                        if (!searchBox || !document.body) return overlay;
+                        if (!overlay) {
+                            overlay = document.createElement('div');
+                            overlay.id = 'mtv-search-overlay';
+                            var closeBtn = document.createElement('button');
+                            closeBtn.id = 'mtv-search-close-btn';
+                            closeBtn.type = 'button';
+                            closeBtn.innerText = '닫기';
+                            closeBtn.onclick = function() { overlay.classList.remove('open'); };
+                            overlay.appendChild(closeBtn);
+                            document.body.appendChild(overlay);
+                        }
+                        if (!overlay.contains(searchBox)) {
+                            var previous = overlay.querySelector('.ewave-header__search');
+                            if (previous) previous.remove();
+                            overlay.insertBefore(searchBox, overlay.firstChild);
+                        }
+                        return overlay;
+                    }
+
+                    function syncPhoneMenu() {
+                        var list = document.querySelector('.ewave-header__menu ul.swiper-wrapper');
+                        if (!list) return;
+                        var menu = list.closest('.ewave-header__menu');
+                        if (!menu || !menu.parentElement) return;
+                        var shell = menu.parentElement;
+                        var created = false;
+                        if (!shell.classList.contains('mtv-phone-menu-shell')) {
+                            shell = document.createElement('div');
+                            shell.className = 'mtv-phone-menu-shell';
+                            menu.parentElement.insertBefore(shell, menu);
+                            // 기존 Swiper 컨테이너와 내부 슬라이드는 함께 이동합니다.
+                            shell.appendChild(menu);
+                            created = true;
+                        }
+                        // 메뉴 DOM이 교체된 경우 남은 빈 컨테이너를 정리합니다.
+                        document.querySelectorAll('.mtv-phone-menu-shell').forEach(function(other) {
+                            if (other !== shell && !other.querySelector('.ewave-header__menu')) other.remove();
+                        });
+                        var home = shell.querySelector('.mtv-phone-menu-home');
+                        if (!home) {
+                            home = document.createElement('a');
+                            home.className = 'mtv-phone-menu-home';
+                            home.id = 'mtv-home-menu-btn';
+                            home.href = 'https://meetgo20.top/';
+                            home.title = '홈';
+                            home.setAttribute('aria-label', '홈');
+                            home.textContent = '⌂';
+                            shell.insertBefore(home, menu);
+                        }
+                        var action = shell.querySelector('.mtv-phone-menu-action');
+                        if (!action) {
+                            action = document.createElement('button');
+                            action.type = 'button';
+                            action.className = 'mtv-phone-menu-action';
+                            shell.appendChild(action);
+                        }
+                        var isPlay = location.pathname.indexOf('/vod/play/') !== -1;
+                        var overlay = ensurePhoneSearchOverlay();
+                        var buttonId = isPlay ? 'mtv-fullscreen-menu-btn' : 'mtv-search-toggle-btn';
+                        if (action.id !== buttonId) {
+                            action.id = buttonId;
+                            action.title = isPlay ? '전체화면' : '검색';
+                            action.setAttribute('aria-label', isPlay ? '영상 전체화면' : '검색');
+                            action.textContent = isPlay ? '⛶' : '🔍';
+                        }
+                        if (isPlay) {
+                            if (overlay) overlay.classList.remove('open');
+                            action.onclick = openPhoneFullscreen;
+                        } else {
+                            action.onclick = function(event) {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                var box = ensurePhoneSearchOverlay();
+                                if (!box) return;
+                                box.classList.add('open');
+                                var input = box.querySelector('input[name="wd"]');
+                                if (input) setTimeout(function() { input.focus(); }, 100);
+                            };
+                        }
+                        // 사이트 Swiper가 있으면 그대로 사용합니다. 미초기화 상태는 기본 가로 스크롤로 표시합니다.
+                        var swiper = (list.parentElement && list.parentElement.swiper) || menu.swiper;
+                        shell.classList.toggle('mtv-phone-native-scroll', !swiper);
+                        if (swiper && typeof swiper.update === 'function' &&
+                            (created || shell.__mtvSwiper !== swiper || shell.__mtvMenuList !== list)) {
+                            shell.__mtvSwiper = swiper;
+                            shell.__mtvMenuList = list;
+                            swiper.update();
                         }
                     }
-                    syncFullscreenMenu();
+                    syncPhoneMenu();
                     if (!window.__mtvPhoneMenuObserver) {
                         var scheduled = false;
                         var observer = new MutationObserver(function() {
@@ -1080,13 +1031,12 @@ class MainActivity : AppCompatActivity() {
                             scheduled = true;
                             setTimeout(function() {
                                 scheduled = false;
-                                syncSearchMenu();
-                                syncFullscreenMenu();
+                                syncPhoneMenu();
                             }, 100);
                         });
                         observer.observe(document.documentElement, {childList:true, subtree:true});
                         window.__mtvPhoneMenuObserver = observer;
-                        window.addEventListener('popstate', syncFullscreenMenu);
+                        window.addEventListener('popstate', syncPhoneMenu);
                     }
                 }
             })();
@@ -1108,9 +1058,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (diagPanel.visibility == View.VISIBLE) {
-                    diagPanel.visibility = View.GONE
-                } else if (customView != null) {
+                if (customView != null) {
                     webView.webChromeClient?.onHideCustomView()
                 } else if (isImmersionMode) {
                     toggleImmersionMode()
