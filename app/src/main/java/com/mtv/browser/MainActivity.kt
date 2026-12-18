@@ -15,6 +15,7 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.SafeBrowsingResponse
@@ -158,6 +159,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                updateScreenAwake(url)
                 pageGeneration++
                 injectedGeneration = -1L
                 mainHandler.removeCallbacksAndMessages(null)
@@ -170,12 +172,21 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
-                if (view?.url == url && !isDestroyed) installPageUi(url)
+                if (view?.url == url && !isDestroyed) {
+                    updateScreenAwake(url)
+                    installPageUi(url)
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (view?.url == url) updateScreenAwake(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (view?.url != url || isDestroyed) return
+                updateScreenAwake(url)
                 installPageUi(url)
                 refreshPageUi()
                 // 로딩 도중 뒤늦게 추가되는 메뉴/회차만 한 번 확인합니다.
@@ -247,6 +258,17 @@ class MainActivity : AppCompatActivity() {
         val path = uri.path.orEmpty()
         return uri.scheme == "https" && uri.host == "meetgo20.top" &&
             path.contains("/vod/play/")
+    }
+
+    // 영상 재생 페이지에서만 화면을 켜 두고, 목록/백그라운드에서는 기존 절전 정책을 유지합니다.
+    // 네이티브 전체화면도 같은 Activity의 Window를 사용하므로 별도 WakeLock이 필요하지 않습니다.
+    private fun updateScreenAwake(url: String?) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (!isDestroyed && !appStopped && isVodPlayUrl(url)) {
+            window.addFlags(flag)
+        } else {
+            window.clearFlags(flag)
+        }
     }
 
     private fun installPageUi(url: String?) {
@@ -1206,7 +1228,11 @@ class MainActivity : AppCompatActivity() {
             var playerBridgeAvailable = $documentStartSupported;
             var detailPage = location.pathname.indexOf('/vod/detail/') !== -1;
             var categories = ['드라마','영화','예능','시사교양','애니'];
-            var nav = null, episodes = null, sourceList = null, actions = null;
+            // 2026-12-18 실제 웹사이트 구조: header#header-top.ewave-header__top,
+            // .ewave-vodlist__thumb DIV > a.thumb-link, UL.ewave-content__playlist.
+            var headerSelector = 'header#header-top,header.ewave-header__top,.ewave-header';
+            var posterSelector = '.ewave-vodlist__thumb a.thumb-link[href],a.ewave-vodlist__thumb[href]';
+            var nav = null, episodes = null, sourceList = null, sourcePanel = null, actions = null;
             var lastFocus = null, initialFocus = false, episodeSignature = '', navSignature = '';
             var frameBox = null, overlay = null, scheduled = false, observer = null, raf = 0;
             var style = document.createElement('style');
@@ -1228,7 +1254,7 @@ class MainActivity : AppCompatActivity() {
                     padding-left:calc(var(--mtv-nav) + var(--mtv-episodes) + var(--mtv-gap)) !important;
                 }
                 html.mtv-tv-layout .mtv-tv-old-header { display:none !important; }
-                html.mtv-tv-layout .container {
+                html.mtv-tv-layout body > .container {
                     box-sizing:border-box !important; width:100% !important; max-width:none !important;
                     margin-left:auto !important; margin-right:auto !important;
                 }
@@ -1268,11 +1294,23 @@ class MainActivity : AppCompatActivity() {
                 html.mtv-tv-mode .mtv-tv-focus-target:focus {
                     outline:3px solid #ffe19b !important; outline-offset:-3px !important;
                     box-shadow:0 0 0 2px #dba74e, 0 0 10px #dba74e !important;
-                    position:relative; z-index:3; text-decoration:none !important;
+                    text-decoration:none !important;
+                }
+                /* thumb-link는 빈 절대위치 a입니다. 포커스 시 relative/scale을 적용하면
+                   포커스 후보의 좌표와 높이가 달라지므로 원래 전체 포스터 영역을 유지합니다. */
+                html.mtv-tv-mode .mtv-tv-poster-host {position:relative !important;}
+                html.mtv-tv-mode .mtv-tv-poster-host > a.thumb-link.mtv-tv-poster {
+                    display:block !important; position:absolute !important; top:0 !important; right:0 !important;
+                    bottom:0 !important; left:0 !important; width:100% !important; height:100% !important;
+                    padding:0 !important; margin:0 !important; transform:none !important;
+                }
+                html.mtv-tv-mode .mtv-tv-poster-host:focus-within,
+                html.mtv-tv-mode .mtv-tv-poster-host.mtv-tv-poster-focused {
+                    outline:4px solid #ffe19b !important; outline-offset:1px !important;
                 }
                 html.mtv-tv-mode a.mtv-tv-poster:focus {
-                    display:block !important; transform:scale(1.015);
-                    outline-offset:-4px !important;
+                    outline:4px solid #ffe19b !important; outline-offset:-4px !important;
+                    transform:none !important;
                 }
                 html.mtv-tv-layout .mtv-tv-original-episodes { display:none !important; }
                 html.mtv-tv-mode .mtv-tv-video-box {
@@ -1280,7 +1318,15 @@ class MainActivity : AppCompatActivity() {
                     aspect-ratio:16/9; position:relative !important; margin:0 !important; padding:0 !important;
                     background:#000 !important;
                 }
-                html.mtv-tv-mode .mtv-tv-video-box > .mtv-tv-video-wrapper,
+                /* 실제 player는 Bootstrap embed-responsive + MacPlayer 구조입니다.
+                   aspect-ratio 미지원 TV도 16:9가 유지되도록 원래 padding 방식 사용. */
+                html.mtv-tv-mode .mtv-tv-video-box.embed-responsive {
+                    height:0 !important; padding:0 0 56.25% !important; aspect-ratio:auto !important;
+                }
+                html.mtv-tv-mode .mtv-tv-video-box > .mtv-tv-video-wrapper {
+                    width:100% !important; height:100% !important; position:absolute !important; top:0 !important; left:0 !important; right:0 !important; bottom:0 !important;
+                    padding:0 !important; margin:0 !important;
+                }
                 html.mtv-tv-mode .mtv-tv-video-wrapper > .mtv-tv-video-wrapper {
                     width:100% !important; height:100% !important; position:relative !important;
                     padding:0 !important; margin:0 !important;
@@ -1300,7 +1346,13 @@ class MainActivity : AppCompatActivity() {
                     top:var(--mtv-gap) !important; left:calc(var(--mtv-nav) + var(--mtv-gap)) !important;
                     right:var(--mtv-gap) !important; z-index:20000 !important;
                 }
-                html.mtv-tv-layout .mtv-tv-search .ewave-header__search { flex:1; min-width:0; }
+                html.mtv-tv-layout .mtv-tv-search .ewave-header__search {
+                    flex:1; min-width:0; position:relative !important; float:none !important;
+                    inset:auto !important; width:auto !important; max-width:none !important;
+                }
+                html.mtv-tv-layout .mtv-tv-search form#search {width:100% !important; min-width:0 !important;}
+                html.mtv-tv-layout .mtv-tv-search button {flex:0 0 auto !important;}
+                html.mtv-tv-layout .mtv-tv-search input[name="wd"] {width:auto !important; flex:1 1 0 !important;}
                 html.mtv-tv-layout .mtv-tv-search input { min-width:0; }
                 html.mtv-tv-mode ul.ewave-page {
                     display:flex !important; justify-content:center; flex-wrap:nowrap !important;
@@ -1316,7 +1368,7 @@ class MainActivity : AppCompatActivity() {
                 html.mtv-tv-layout.mtv-phone-immersive .mtv-tv-actions { display:none !important; }
                 html.mtv-tv-mode.mtv-phone-immersive .mtv-immersive-player {
                     position:fixed !important; inset:0 !important; width:100vw !important;
-                    height:100vh !important; aspect-ratio:auto !important; z-index:2147483647 !important;
+                    height:100vh !important; padding:0 !important; aspect-ratio:auto !important; z-index:2147483647 !important;
                 }
                 html.mtv-tv-layout .mtv-tv-poster-grid {
                     display:grid !important; grid-template-columns:repeat(4,minmax(0,1fr)) !important;
@@ -1367,8 +1419,15 @@ class MainActivity : AppCompatActivity() {
             function setFocus(el) {
                 if (!visible(el)) return false;
                 try { el.focus({preventScroll:true}); } catch(e) { el.focus(); }
-                // In a fixed side panel, only its own list should scroll.
-                el.scrollIntoView({block:'nearest', inline:'nearest', behavior:'auto'});
+                var scrollEl=el.closest('.mtv-tv-poster-host') || el;
+                var panel=el.closest('.mtv-tv-sidebar,.mtv-tv-episodes');
+                if (panel) {
+                    var er=el.getBoundingClientRect(),pr=panel.getBoundingClientRect();
+                    if (er.bottom>pr.bottom) panel.scrollTop+=er.bottom-pr.bottom+6;
+                    if (er.top<pr.top) panel.scrollTop-=pr.top-er.top+6;
+                } else {
+                    scrollEl.scrollIntoView({block:'nearest', inline:'nearest', behavior:'auto'});
+                }
                 return document.activeElement === el;
             }
             function makeSearch(header) {
@@ -1394,13 +1453,13 @@ class MainActivity : AppCompatActivity() {
                 return true;
             }
             function setupNav() {
-                var header = document.querySelector('.ewave-header');
-                var oldMenu = header && header.querySelector('.ewave-header__menu');
-                if (!oldMenu || !document.body) return;
+                var oldMenu = document.querySelector('.ewave-header__menu');
+                var header = oldMenu && (oldMenu.closest(headerSelector) || oldMenu.closest('header'));
+                if (!oldMenu || !header || !document.body) return;
                 var links = Array.from(oldMenu.querySelectorAll('a[href]'));
                 var items = categories.map(function(name) {
                     var a = links.find(function(link) {
-                        return (link.textContent || '').replace(/\s+/g,'') === name && safeLink(link);
+                        return (link.textContent || link.title || '').replace(/\s+/g,'') === name && safeLink(link);
                     });
                     if (!a) return null;
                     return {name:name, href:safeLink(a).href, active: safeLink(a).pathname === location.pathname || !!a.closest('.active,.on,.current')};
@@ -1411,8 +1470,15 @@ class MainActivity : AppCompatActivity() {
                     if (nav) { nav.remove(); nav=null; navSignature=''; }
                     if (episodes) {episodes.remove();episodes=null;episodeSignature='';}
                     if (sourceList) sourceList.classList.remove('mtv-tv-original-episodes');
+                    if (sourcePanel) sourcePanel.classList.remove('mtv-tv-original-episodes');
                     root.classList.remove('mtv-tv-layout','mtv-tv-has-episodes');
-                    links.forEach(function(a){ if(safeLink(a)) target(a,'menu'); });
+                    // 세로 메뉴가 준비되지 않으면 원본 포커스를 가로채지 않습니다.
+                    if (overlay && overlay.isConnected) {
+                        var oldSearch=overlay.querySelector('.ewave-header__search');
+                        var side=header.querySelector('.ewave-header__side');
+                        if(oldSearch && side && !side.querySelector('.ewave-header__search')) side.appendChild(oldSearch);
+                        overlay.remove();overlay=null;
+                    }
                     return;
                 }
                 var signature = items.map(function(item) {return item.href + ':' + item.active;}).join('|');
@@ -1475,12 +1541,22 @@ class MainActivity : AppCompatActivity() {
                 var known = Array.from(document.querySelectorAll(
                     '.ewave-content__playlist, .ewave-playlist, ul.playlist, ol.playlist, .vod-play-list'
                 ));
+                var active = known.find(function(g) {
+                    var pane=g.closest('.tab-pane');
+                    return pane && pane.classList.contains('active') && episodeLinks(g,true).length;
+                });
+                if (active) return {group:active,links:episodeLinks(active,true)};
+                var shown=known.find(function(g){return visible(g) && episodeLinks(g,true).length;});
+                if (shown) return {group:shown,links:episodeLinks(shown,true)};
+                // 자체적으로 이미 이동한 목록은 숨겨진 상태에서도 계속 사용할 수 있습니다.
+                if (sourceList && sourceList.isConnected && episodeLinks(sourceList,true).length)
+                    return {group:sourceList,links:episodeLinks(sourceList,true)};
                 for (var i=0;i<known.length;i++) {
                     var links = episodeLinks(known[i],true);
                     if (links.length) return {group:known[i],links:links};
                 }
                 var groups = Array.from(document.querySelectorAll('ul,ol')).filter(function(g) {
-                    return !g.closest('.ewave-header,.mtv-tv-sidebar,.mtv-tv-episodes,.more-btn');
+                    return !g.closest(headerSelector + ',.mtv-tv-sidebar,.mtv-tv-episodes,.more-btn');
                 });
                 var best = null;
                 groups.forEach(function(group) {
@@ -1496,12 +1572,21 @@ class MainActivity : AppCompatActivity() {
                 if (!found) {
                     if (episodes) { episodes.remove(); episodes=null; episodeSignature=''; }
                     if (sourceList) sourceList.classList.remove('mtv-tv-original-episodes');
+                    if (sourcePanel) sourcePanel.classList.remove('mtv-tv-original-episodes');
                     root.classList.remove('mtv-tv-has-episodes');
                     return;
                 }
                 found.links.forEach(function(a) { target(a,'episode-original'); });
                 if (!playPage || !root.classList.contains('mtv-tv-layout')) return;
-                var sig = found.links.map(function(a) { return safeLink(a).href + ':' + episodeLabel(a); }).join('|');
+                function episodeKey(path) {
+                    var m=path.match(/\/sid\/([^/]+)\/nid\/([^/.]+)/i);
+                    return m ? m[1] + '/' + m[2] : path;
+                }
+                function isCurrent(a) {
+                    return !!a.closest('li.active,li.on,a.active,a.on') ||
+                        episodeKey(safeLink(a).pathname) === episodeKey(location.pathname);
+                }
+                var sig = found.links.map(function(a) { return safeLink(a).href + ':' + episodeLabel(a) + ':' + isCurrent(a); }).join('|');
                 if (!episodes) {
                     episodes = document.createElement('aside');
                     episodes.className = 'mtv-tv-episodes';
@@ -1520,7 +1605,7 @@ class MainActivity : AppCompatActivity() {
                         var link = document.createElement('a');
                         link.href = u.href;
                         link.textContent = episodeLabel(a);
-                        if (u.pathname === location.pathname) {
+                        if (isCurrent(a)) {
                             link.classList.add('mtv-tv-selected');
                             link.setAttribute('aria-current','true');
                         }
@@ -1538,6 +1623,15 @@ class MainActivity : AppCompatActivity() {
                 if (sourceList && sourceList !== found.group) sourceList.classList.remove('mtv-tv-original-episodes');
                 sourceList = found.group;
                 sourceList.classList.add('mtv-tv-original-episodes');
+                // 회차 패널에 다른 실사용 링크/버튼(서버 선택 등)이 없다면 제목까지 숨깁니다.
+                var panel=sourceList.closest('.ewave-pannel-box');
+                if (sourcePanel && sourcePanel !== panel) sourcePanel.classList.remove('mtv-tv-original-episodes');
+                if (panel) {
+                    var extra=Array.from(panel.querySelectorAll('a[href],button,select')).some(function(el){
+                        return !el.closest('.ewave-content__playlist') && visible(el);
+                    });
+                    if (!extra) {sourcePanel=panel;panel.classList.add('mtv-tv-original-episodes');}
+                }
                 root.classList.add('mtv-tv-has-episodes');
             }
             function setupPlayer() {
@@ -1577,37 +1671,34 @@ class MainActivity : AppCompatActivity() {
                 if (actions.nextElementSibling !== box && box.parentElement) box.parentElement.insertBefore(actions,box);
             }
             function setupFocusTargets() {
-                var cards = Array.from(document.querySelectorAll('.ewave-vodlist__box, .ewave-vodlist__item, .ewave-vodlist > li'));
-                document.querySelectorAll('ul.ewave-vodlist').forEach(function(list) {
-                    var children=Array.from(list.children);
-                    if (children.length>1 && children.every(function(li){return li.tagName==='LI' && li.querySelector('a.ewave-vodlist__thumb[href]');})) {
-                        list.classList.add('mtv-tv-poster-grid');
-                    }
-                });
-                cards.forEach(function(card) {
-                    var links = Array.from(card.querySelectorAll('a[href]')).filter(function(a){return !!safeLink(a,'/vod/detail/');});
-                    if (!links.length) return;
-                    var poster = links.find(function(a){return a.matches('.ewave-vodlist__thumb') || a.querySelector('img,.ewave-vodlist__thumb');}) || links[0];
+                // 웹사이트는 포스터 링크와 제목 링크에 서로 다른 난수 ID를 사용합니다.
+                // 같은 URL이라고 가정하지 않고, 실제 카드 단위로 제목 링크를 제외합니다.
+                document.querySelectorAll('.ewave-vodlist__box').forEach(function(card) {
+                    var links=Array.from(card.querySelectorAll('a[href]'));
+                    var poster=card.querySelector(posterSelector);
+                    if (!poster || !safeLink(poster,'/vod/detail/')) return;
+                    var host=poster.closest('.ewave-vodlist__thumb');
+                    if (host && host!==poster) host.classList.add('mtv-tv-poster-host');
+                    target(poster,'poster');
+                    poster.classList.add('mtv-tv-poster');
                     links.forEach(function(a) {
-                        if (a === poster) {target(a,'poster');a.classList.add('mtv-tv-poster');}
-                        else {a.tabIndex = -1;a.classList.remove('mtv-tv-focus-target');delete a.dataset.mtvKind;}
+                        if (a!==poster && safeLink(a,'/vod/detail/')) {
+                            a.tabIndex=-1;
+                            a.classList.remove('mtv-tv-focus-target','mtv-tv-poster');
+                            delete a.dataset.mtvKind;
+                        }
                     });
                 });
-                // 일부 템플릿에는 poster 클래스만 존재합니다.
-                document.querySelectorAll('a.ewave-vodlist__thumb[href]').forEach(function(a) {
-                    if (safeLink(a,'/vod/detail/')) {
-                        target(a,'poster');a.classList.add('mtv-tv-poster');
-                        var card=a.closest('li,.ewave-vodlist__box');
-                        if (card) card.querySelectorAll('a[href]').forEach(function(link){
-                            if(link!==a && safeLink(link,'/vod/detail/') && link.href===a.href){
-                                link.tabIndex=-1;link.classList.remove('mtv-tv-focus-target');delete link.dataset.mtvKind;
-                            }
-                        });
-                    }
+                // 홈의 실제 최신 업데이트 목록은 UL.tab-content.ewave-pannel_bd 입니다.
+                // 일반 목록(UL.ewave-vodlist)과 함께 직접 자식 카드만 균등 열로 표시합니다.
+                document.querySelectorAll('ul.ewave-vodlist,ul.tab-content.ewave-pannel_bd').forEach(function(list) {
+                    var children=Array.from(list.children);
+                    if (children.length>1 && children.every(function(li) {
+                        return li.tagName==='LI' && li.querySelectorAll(posterSelector).length===1;
+                    })) list.classList.add('mtv-tv-poster-grid');
                 });
-                // 정렬 및 페이지 이동 포함. 카드 제목은 후보에서 제외합니다.
                 document.querySelectorAll('ul.ewave-page a[href], .ewave-screen a[href], .ewave-pannel__head a[href], .ewave-vodlist__head a[href], a.btn[href*="/vod/play/"]').forEach(function(a) {
-                    if (!a.dataset.mtvKind && !a.closest('.mtv-tv-old-header,.mtv-tv-original-episodes,.more-btn') && safeLink(a)) target(a,'other');
+                    if (!a.dataset.mtvKind && !a.closest(headerSelector + ',.mtv-tv-original-episodes,.more-btn') && safeLink(a)) target(a,'other');
                 });
             }
             function candidates() {
@@ -1617,7 +1708,7 @@ class MainActivity : AppCompatActivity() {
                 if (root.classList.contains('mtv-phone-immersive') || (overlay && overlay.classList.contains('open'))) return;
                 var all = candidates();
                 if (all.indexOf(document.activeElement) !== -1) return;
-                if (visible(lastFocus) && setFocus(lastFocus)) return;
+                if (all.indexOf(lastFocus)!==-1 && setFocus(lastFocus)) return;
                 var saved = '';
                 try {
                     var rows = JSON.parse(sessionStorage.getItem('mtv-tv-focus') || '[]');
@@ -1647,8 +1738,11 @@ class MainActivity : AppCompatActivity() {
                 return best;
             }
             function onKey(e) {
-                if (root.classList.contains('mtv-phone-immersive')) return;
+                if (!root.classList.contains('mtv-tv-layout') || root.classList.contains('mtv-phone-immersive')) return;
                 var key=e.key, active=document.activeElement;
+                if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].indexOf(key)<0) {
+                    key={37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown'}[e.keyCode] || key;
+                }
                 if (overlay && overlay.classList.contains('open')) {
                     if (key==='Escape') {overlay.classList.remove('open');setFocus(document.getElementById('mtv-tv-search'));e.preventDefault();}
                     return; // 검색 입력/IME의 키는 원래대로 전달
@@ -1658,7 +1752,7 @@ class MainActivity : AppCompatActivity() {
                 var all = candidates(), current=active;
                 if (all.indexOf(current)===-1) {
                     restoreFocus();
-                    if (all.indexOf(document.activeElement)!==-1) { e.preventDefault();e.stopPropagation(); }
+                    if (all.indexOf(document.activeElement)!==-1) { e.preventDefault();e.stopImmediatePropagation(); }
                     return;
                 }
                 var menu=all.filter(function(el){return el.dataset.mtvKind==='menu';});
@@ -1687,13 +1781,27 @@ class MainActivity : AppCompatActivity() {
                         next=selected(eps)||eps[0]||selected(menu)||spatial(current,menu,key)||menu[0]||next;
                     }
                 }
-                e.preventDefault();
-                e.stopPropagation();
-                if (next) setFocus(next);
+                // 정상 후보에서 경계에 도달한 경우 현재 포커스를 유지합니다.
+                // 실제 포커스 이동에 실패한 경우에는 웹뷰 기본 동작을 허용합니다.
+                if (!next || setFocus(next)) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                }
             }
-            document.addEventListener('keydown',onKey,true);
+            window.addEventListener('keydown',onKey,true);
+            var markedPoster=null;
             document.addEventListener('focusin',function(e) {
-                if (e.target && e.target.classList && e.target.classList.contains('mtv-tv-focus-target')) lastFocus=e.target;
+                if (markedPoster) {markedPoster.classList.remove('mtv-tv-poster-focused');markedPoster=null;}
+                if (e.target && e.target.classList && e.target.classList.contains('mtv-tv-focus-target')) {
+                    lastFocus=e.target;
+                    markedPoster=e.target.closest('.mtv-tv-poster-host');
+                    if(markedPoster) markedPoster.classList.add('mtv-tv-poster-focused');
+                }
+            });
+            document.addEventListener('focusout',function(e) {
+                if (markedPoster && markedPoster.contains(e.target)) {
+                    markedPoster.classList.remove('mtv-tv-poster-focused');markedPoster=null;
+                }
             });
             document.addEventListener('click',remember,true);
             window.addEventListener('pagehide',function(e) {
@@ -1705,6 +1813,7 @@ class MainActivity : AppCompatActivity() {
                 if (observer) observer.disconnect();
                 try {
                     setupNav();
+                    if (!root.classList.contains('mtv-tv-layout')) return;
                     setupEpisodes();
                     setupPlayer();
                     setupFocusTargets();
@@ -1720,7 +1829,7 @@ class MainActivity : AppCompatActivity() {
                 var relevant=records.some(function(record) {
                     if (record.target.closest && record.target.closest('.mtv-tv-sidebar,.mtv-tv-episodes,.mtv-tv-actions,#mtv-search-overlay')) return false;
                     return Array.from(record.addedNodes).concat(Array.from(record.removedNodes)).some(function(node) {
-                        return node.nodeType===1 && (node.matches('a,li,ul,iframe,video,.ewave-header,.ewave-vodlist__box') ||
+                        return node.nodeType===1 && (node.matches('a,li,ul,iframe,video,header,.ewave-header__top,.ewave-header,.ewave-vodlist__box') ||
                             node.querySelector('a[href],iframe,video'));
                     });
                 });
@@ -1779,6 +1888,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         appStopped = false
         if (::webView.isInitialized && !isDestroyed) {
+            updateScreenAwake(webView.url)
             webView.onResume()
             refreshPageUi()
         }
@@ -1786,6 +1896,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         appStopped = true
+        updateScreenAwake(null)
         mainHandler.removeCallbacksAndMessages(null)
         if (::webView.isInitialized && !isDestroyed) {
             if (!isChangingConfigurations) webView.evaluateJavascript("window.__mtvPauseMedia && window.__mtvPauseMedia();", null)
@@ -1805,6 +1916,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
+        updateScreenAwake(null)
         mainHandler.removeCallbacksAndMessages(null)
         if (::webView.isInitialized) {
             customViewCallback?.onCustomViewHidden()
