@@ -471,7 +471,18 @@ class MainActivity : AppCompatActivity() {
                 });
                 var iframes = Array.from(document.querySelectorAll('iframe')).map(function(f) {
                     var r = f.getBoundingClientRect();
-                    return { id: f.id || '', cls: f.className || '', src: f.src || '', w: Math.round(r.width), h: Math.round(r.height) };
+                    return {
+                        id: f.id || '',
+                        cls: f.className || '',
+                        src: f.src || '',
+                        allow: f.getAttribute('allow') || '',
+                        sandbox: f.getAttribute('sandbox') || '',
+                        loading: f.getAttribute('loading') || '',
+                        referrerpolicy: f.getAttribute('referrerpolicy') || '',
+                        w: Math.round(r.width),
+                        h: Math.round(r.height),
+                        outer: f.outerHTML.slice(0, 1000)
+                    };
                 });
                 var payload = JSON.stringify({
                     url: location.href,
