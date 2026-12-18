@@ -203,16 +203,29 @@ class MainActivity : AppCompatActivity() {
 
                 // 회차 이동 후 이전 페이지 작업이 새 페이지에 적용되지 않도록 보호합니다.
                 val generation = pageGeneration
-                val delays = listOf(800L, 1800L, 3200L)
+                // TV와 재생 페이지의 autoplay 재시도 일정은 그대로 유지합니다.
+                // 휴대폰 일반 목록은 800ms의 가벼운 메뉴 재확인만 실행합니다.
+                val delays = if (isTvMode || isVodPlayUrl(url)) {
+                    listOf(800L, 1800L, 3200L)
+                } else {
+                    listOf(800L)
+                }
                 for (delay in delays) {
                     mainHandler.postDelayed({
                         if (generation == pageGeneration && webView.url == url) {
-                            injectCleanupCssAndDom()
                             if (isTvMode) {
+                                injectCleanupCssAndDom()
                                 enableIframeAutoplayPermission()
                                 tryBestEffortAutoPlay()
-                            } else if (isVodPlayUrl(url)) {
-                                ensurePhoneAutoplayPermission()
+                            } else {
+                                // 전체 CSS/DOM 스크립트를 다시 전달하지 않습니다.
+                                if (delay == 800L) {
+                                    webView.evaluateJavascript(
+                                        "if (typeof window.__mtvRefreshPhoneMenu === 'function') window.__mtvRefreshPhoneMenu();",
+                                        null
+                                    )
+                                }
+                                if (isVodPlayUrl(url)) ensurePhoneAutoplayPermission()
                             }
                             updatePlayButtonsVisibility(webView.url)
                         }
@@ -730,6 +743,33 @@ class MainActivity : AppCompatActivity() {
                             margin: 0 !important;
                             overflow-x: hidden !important;
                         }
+                        /* 휴대폰 가운데 메뉴의 가는 선만 제거합니다.
+                           원래 헤더 테두리 및 활성 탭의 밑줄은 변경하지 않습니다. */
+                        .mtv-phone-menu-shell,
+                        .mtv-phone-menu-shell > .ewave-header__menu,
+                        .mtv-phone-menu-shell .swiper-wrapper {
+                            border: 0 !important;
+                            box-shadow: none !important;
+                            background-image: none !important;
+                        }
+                        .mtv-phone-menu-shell::before,
+                        .mtv-phone-menu-shell::after,
+                        .mtv-phone-menu-shell > .ewave-header__menu::before,
+                        .mtv-phone-menu-shell > .ewave-header__menu::after,
+                        .mtv-phone-menu-shell .swiper-wrapper::before,
+                        .mtv-phone-menu-shell .swiper-wrapper::after {
+                            content: none !important;
+                            display: none !important;
+                        }
+                        .mtv-phone-menu-shell > .ewave-header__menu,
+                        .mtv-phone-menu-shell .swiper-wrapper {
+                            scrollbar-width: none !important;
+                        }
+                        .mtv-phone-menu-shell > .ewave-header__menu::-webkit-scrollbar,
+                        .mtv-phone-menu-shell .swiper-wrapper::-webkit-scrollbar,
+                        .mtv-phone-menu-shell .swiper-scrollbar {
+                            display: none !important;
+                        }
                         /* Swiper가 계산하는 슬라이드 폭과 실제 폭을 일치시킵니다.
                            좁은 화면에서 글자를 줄바꿈하거나 말줄임하지 않습니다. */
                         .mtv-phone-menu-shell .swiper-wrapper {
@@ -768,9 +808,6 @@ class MainActivity : AppCompatActivity() {
                             overflow-x: auto !important;
                             scrollbar-width: none !important;
                             touch-action: pan-x pan-y !important;
-                        }
-                        .mtv-phone-menu-shell.mtv-phone-native-scroll > .ewave-header__menu::-webkit-scrollbar {
-                            display: none;
                         }
                         .mtv-phone-menu-shell.mtv-phone-native-scroll .swiper-wrapper {
                             width: max-content !important;
@@ -818,13 +855,14 @@ class MainActivity : AppCompatActivity() {
                             outline: 1px solid #facc15 !important;
                             outline-offset: -1px;
                         }
-                        /* 휴대폰의 웹 목록에서 확인된 5개 이동 버튼만 적용합니다.
-                           원래 링크, 활성/비활성 상태 및 색상은 변경하지 않습니다. */
-                        html.mtv-phone-layout .mtv-phone-pagination {
-                            display: grid !important;
-                            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)
-                                minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) !important;
+                        /* 원본 사이트에서 확인한 ul.ewave-page.text-center.clearfix.
+                           clearfix 가상 요소가 배치에 끼어드는 문제를 제거합니다.
+                           첫/마지막 페이지처럼 버튼이 3개인 경우도 자동으로 한 줄에 맞춥니다. */
+                        html.mtv-phone-layout ul.ewave-page {
+                            display: flex !important;
+                            flex-wrap: nowrap !important;
                             align-items: stretch !important;
+                            justify-content: center !important;
                             gap: clamp(3px, 1vw, 8px) !important;
                             width: 100% !important;
                             min-width: 0 !important;
@@ -833,12 +871,22 @@ class MainActivity : AppCompatActivity() {
                             margin-inline: auto !important;
                             padding-inline: 0 !important;
                         }
-                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item {
+                        html.mtv-phone-layout ul.ewave-page::before,
+                        html.mtv-phone-layout ul.ewave-page::after {
+                            content: none !important;
+                            display: none !important;
+                        }
+                        /* 사이트의 PC용 개별 페이지 번호는 휴대폰에서 숨깁니다. */
+                        html.mtv-phone-layout ul.ewave-page > li.hide-mobile {
+                            display: none !important;
+                        }
+                        html.mtv-phone-layout ul.ewave-page > li:not(.hide-mobile) {
                             display: flex !important;
-                            align-items: center !important;
+                            align-items: stretch !important;
                             justify-content: center !important;
+                            flex: 1 1 0 !important;
                             float: none !important;
-                            width: 100% !important;
+                            width: auto !important;
                             min-width: 0 !important;
                             max-width: none !important;
                             min-height: 40px !important;
@@ -848,15 +896,12 @@ class MainActivity : AppCompatActivity() {
                             list-style: none !important;
                             white-space: nowrap !important;
                         }
-                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > a,
-                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > button,
-                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > span,
-                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > strong,
-                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > div,
-                        html.mtv-phone-layout .mtv-phone-pagination > a.mtv-page-item,
-                        html.mtv-phone-layout .mtv-phone-pagination > button.mtv-page-item,
-                        html.mtv-phone-layout .mtv-phone-pagination > span.mtv-page-item,
-                        html.mtv-phone-layout .mtv-phone-pagination > strong.mtv-page-item {
+                        /* 원본 모바일 현재/전체 페이지 번호 (예: 2/42)는 조금 넓게. */
+                        html.mtv-phone-layout ul.ewave-page > li.hide-pc:not(.hide-mobile) {
+                            flex: 1.5 1 0 !important;
+                        }
+                        html.mtv-phone-layout ul.ewave-page > li:not(.hide-mobile) > a,
+                        html.mtv-phone-layout ul.ewave-page > li:not(.hide-mobile) > span {
                             display: flex !important;
                             align-items: center !important;
                             justify-content: center !important;
@@ -959,14 +1004,17 @@ class MainActivity : AppCompatActivity() {
                     (document.head || document.documentElement).appendChild(style);
                 }
 
-                document.querySelectorAll('.ewave-header__menu li.swiper-slide').forEach(function(li) {
-                    var txt = (li.innerText || '').trim();
-                    var a = li.querySelector('a');
-                    var href = a ? (a.getAttribute('href') || '') : '';
-                    if (txt.indexOf('링크동맹') !== -1 || href.indexOf('banner2') !== -1 || href.indexOf('type/999') !== -1) {
-                        li.style.display = 'none';
-                    }
-                });
+                // TV의 기존 메뉴 정리는 그대로 둡니다. 휴대폰은 메뉴 동기화 시에만 처리합니다.
+                if (!$phoneMenuEnabled) {
+                    document.querySelectorAll('.ewave-header__menu li.swiper-slide').forEach(function(li) {
+                        var txt = (li.innerText || '').trim();
+                        var a = li.querySelector('a');
+                        var href = a ? (a.getAttribute('href') || '') : '';
+                        if (txt.indexOf('링크동맹') !== -1 || href.indexOf('banner2') !== -1 || href.indexOf('type/999') !== -1) {
+                            li.style.display = 'none';
+                        }
+                    });
+                }
 
                 function syncSearchMenu() {
                     var menuList = document.querySelector('.ewave-header__menu ul.swiper-wrapper');
@@ -1006,50 +1054,6 @@ class MainActivity : AppCompatActivity() {
                 // 휴대폰 전용: 가운데 기존 Swiper를 유지하고 홈/기능 버튼은 좌우에 고정합니다.
                 if ($phoneMenuEnabled && location.origin === 'https://meetgo20.top') {
                     document.documentElement.classList.add('mtv-phone-layout');
-
-                    // 클래스명이 달라도 화면의 의미가 정확히 일치하는 5개 버튼만 선택합니다.
-                    // 기존 DOM을 복사하거나 이동시키지 않으므로 원본 회차/페이지 링크는 보존됩니다.
-                    function syncPhonePagination() {
-                        function label(el) {
-                            return (el.textContent || '').replace(/\s+/g, '');
-                        }
-                        function isPager(items) {
-                            if (items.length !== 5) return false;
-                            var labels = items.map(label);
-                            return /^(<<|«|≪|⟪|❮❮|‹‹)$/.test(labels[0]) &&
-                                /^(<|‹|❮|〈|⟨)$/.test(labels[1]) &&
-                                /^\d+[/／]\d+$/.test(labels[2]) &&
-                                /^(>|›|❯|〉|⟩)$/.test(labels[3]) &&
-                                /^(>>|»|≫|⟫|❯❯|››)$/.test(labels[4]) &&
-                                items.some(function(el) {
-                                    return el.matches('a[href],button') || !!el.querySelector('a[href],button');
-                                });
-                        }
-                        function visibleItems(row) {
-                            return Array.from(row.children).filter(function(el) {
-                                return getComputedStyle(el).display !== 'none';
-                            });
-                        }
-                        // 재렌더링되어 구조가 달라진 목록의 이전 표시를 제거합니다.
-                        document.querySelectorAll('.mtv-phone-pagination').forEach(function(row) {
-                            if (!isPager(visibleItems(row))) {
-                                row.classList.remove('mtv-phone-pagination');
-                                Array.from(row.children).forEach(function(el) { el.classList.remove('mtv-page-item'); });
-                            }
-                        });
-                        document.querySelectorAll('ul,ol,nav,div,p').forEach(function(row) {
-                            var all = Array.from(row.children);
-                            if (all.length < 5 || all.length > 30) return;
-                            // 숨겨진 PC용 페이지 번호가 섞여 있는 목록도 처리합니다.
-                            if (!all.some(function(el) { return /^\d+[/／]\d+$/.test(label(el)); })) return;
-                            // 숨겨진 PC/모바일 복제 메뉴를 강제로 표시하지 않습니다.
-                            if (getComputedStyle(row).display === 'none') return;
-                            var items = visibleItems(row);
-                            if (!isPager(items)) return;
-                            row.classList.add('mtv-phone-pagination');
-                            items.forEach(function(el) { el.classList.add('mtv-page-item'); });
-                        });
-                    }
 
                     function findPhonePlayer() {
                         var frames = Array.from(document.querySelectorAll('iframe'));
@@ -1112,6 +1116,17 @@ class MainActivity : AppCompatActivity() {
                         if (!list) return;
                         var menu = list.closest('.ewave-header__menu');
                         if (!menu || !menu.parentElement) return;
+                        var hiddenChanged = false;
+                        list.querySelectorAll('li.swiper-slide').forEach(function(li) {
+                            var txt = (li.textContent || '').trim();
+                            var a = li.querySelector('a');
+                            var href = a ? (a.getAttribute('href') || '') : '';
+                            if ((txt.indexOf('링크동맹') !== -1 || href.indexOf('banner2') !== -1 ||
+                                href.indexOf('type/999') !== -1) && li.style.display !== 'none') {
+                                li.style.display = 'none';
+                                hiddenChanged = true;
+                            }
+                        });
                         var shell = menu.parentElement;
                         var created = false;
                         if (!shell.classList.contains('mtv-phone-menu-shell')) {
@@ -1173,48 +1188,76 @@ class MainActivity : AppCompatActivity() {
                         shell.classList.toggle('mtv-phone-native-scroll', !swiper);
                         var menuWidth = menu.clientWidth;
                         if (swiper && typeof swiper.update === 'function' && !swiper.destroyed &&
-                            (created || shell.__mtvSwiper !== swiper || shell.__mtvMenuList !== list ||
-                             shell.__mtvMenuWidth !== menuWidth)) {
+                            (created || hiddenChanged || shell.__mtvSwiper !== swiper ||
+                             shell.__mtvMenuList !== list || shell.__mtvMenuWidth !== menuWidth ||
+                             shell.__mtvMenuItems !== list.children.length)) {
                             shell.__mtvSwiper = swiper;
                             shell.__mtvMenuList = list;
                             shell.__mtvMenuWidth = menuWidth;
+                            shell.__mtvMenuItems = list.children.length;
                             swiper.update();
                         }
                     }
-                    function syncPhoneLayout() {
-                        syncPhonePagination();
-                        syncPhoneMenu();
-                    }
-                    syncPhoneLayout();
-                    if (!window.__mtvPhoneMenuObserver) {
+                    // 목록 전체가 아닌 헤더/검색 영역만 감시합니다.
+                    // 메뉴가 아직 생기지 않았을 때만 문서 전체를 임시 감시합니다.
+                    if (typeof window.__mtvRefreshPhoneMenu !== 'function') {
                         var scheduled = false;
-                        var observer = new MutationObserver(function() {
-                            if (scheduled) return;
+                        var observer = new MutationObserver(function(records) {
+                            // Swiper 슬라이드 활성 클래스의 연속 변경에는 반응하지 않습니다.
+                            var relevant = records.some(function(record) {
+                                return record.type !== 'attributes' ||
+                                    (record.target.matches &&
+                                     record.target.matches('.ewave-header__menu'));
+                            });
+                            if (!relevant || scheduled) return;
                             scheduled = true;
                             setTimeout(function() {
                                 scheduled = false;
-                                syncPhoneLayout();
+                                refreshPhoneMenu();
                             }, 100);
                         });
-                        observer.observe(document.documentElement, {childList:true, subtree:true});
+
+                        function observePhoneMenu() {
+                            var header = document.querySelector('.ewave-header');
+                            if (!header) {
+                                observer.observe(document.documentElement, {childList:true, subtree:true});
+                                return;
+                            }
+                            observer.observe(header, {
+                                childList:true, subtree:true, attributes:true, attributeFilter:['class']
+                            });
+                            // 헤더나 그 상위 요소가 교체되는 경우도 잡되,
+                            // 상위 요소의 하위 포스터/목록 변경은 감시하지 않습니다.
+                            for (var parent = header.parentElement; parent; parent = parent.parentElement) {
+                                observer.observe(parent, {childList:true});
+                            }
+                            var overlay = document.getElementById('mtv-search-overlay');
+                            if (overlay && !header.contains(overlay)) {
+                                observer.observe(overlay, {childList:true, subtree:true});
+                            }
+                        }
+
+                        function refreshPhoneMenu() {
+                            // 우리가 만든 DOM 변경 때문에 계속 다시 호출되는 것을 방지합니다.
+                            observer.disconnect();
+                            try {
+                                syncPhoneMenu();
+                            } finally {
+                                observePhoneMenu();
+                            }
+                        }
+
                         window.__mtvPhoneMenuObserver = observer;
-                        window.addEventListener('popstate', syncPhoneLayout);
-                        // 기기 회전, 분할 화면 등에 대응해 Swiper의 폭도 다시 계산합니다.
+                        window.__mtvRefreshPhoneMenu = refreshPhoneMenu;
+                        window.addEventListener('popstate', refreshPhoneMenu);
+                        // 회전/분할 화면의 폭 변경 시에만 Swiper를 다시 계산합니다.
                         var resizeTimer = null;
                         window.addEventListener('resize', function() {
                             clearTimeout(resizeTimer);
-                            resizeTimer = setTimeout(function() {
-                                // 미디어 쿼리로 숨겨지는 원래 목록을 다시 판별합니다.
-                                document.querySelectorAll('.mtv-phone-pagination').forEach(function(row) {
-                                    row.classList.remove('mtv-phone-pagination');
-                                    Array.from(row.children).forEach(function(el) {
-                                        el.classList.remove('mtv-page-item');
-                                    });
-                                });
-                                syncPhoneLayout();
-                            }, 150);
+                            resizeTimer = setTimeout(refreshPhoneMenu, 150);
                         });
                     }
+                    window.__mtvRefreshPhoneMenu();
                 }
             })();
         """.trimIndent()
