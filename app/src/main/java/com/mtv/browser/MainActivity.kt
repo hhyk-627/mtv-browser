@@ -706,7 +706,8 @@ class MainActivity : AppCompatActivity() {
                         }
                         .mtv-phone-menu-shell {
                             display: grid !important;
-                            grid-template-columns: 34px minmax(0, 1fr) 34px !important;
+                            --mtv-side-width: clamp(38px, 10vw, 44px);
+                            grid-template-columns: var(--mtv-side-width) minmax(0, 1fr) var(--mtv-side-width) !important;
                             align-items: center !important;
                             width: 100% !important;
                             max-width: 100% !important;
@@ -729,6 +730,40 @@ class MainActivity : AppCompatActivity() {
                             margin: 0 !important;
                             overflow-x: hidden !important;
                         }
+                        /* Swiper가 계산하는 슬라이드 폭과 실제 폭을 일치시킵니다.
+                           좁은 화면에서 글자를 줄바꿈하거나 말줄임하지 않습니다. */
+                        .mtv-phone-menu-shell .swiper-wrapper {
+                            display: flex !important;
+                            align-items: center !important;
+                            flex-wrap: nowrap !important;
+                            gap: 0 !important;
+                            margin: 0 !important;
+                            padding: 0 !important;
+                        }
+                        .mtv-phone-menu-shell .swiper-slide {
+                            flex: 0 0 auto !important;
+                            width: auto !important;
+                            min-width: max-content !important;
+                            max-width: none !important;
+                            box-sizing: border-box !important;
+                            white-space: nowrap !important;
+                            overflow: visible !important;
+                        }
+                        .mtv-phone-menu-shell .swiper-slide > a {
+                            display: inline-flex !important;
+                            align-items: center !important;
+                            justify-content: center !important;
+                            box-sizing: border-box !important;
+                            width: auto !important;
+                            min-width: max-content !important;
+                            max-width: none !important;
+                            padding-inline: clamp(4px, 1.15vw, 9px) !important;
+                            white-space: nowrap !important;
+                            overflow: visible !important;
+                            text-overflow: clip !important;
+                            font-size: clamp(13px, 3.8vw, 16px) !important;
+                            line-height: 1.35 !important;
+                        }
                         .mtv-phone-menu-shell.mtv-phone-native-scroll > .ewave-header__menu {
                             overflow-x: auto !important;
                             scrollbar-width: none !important;
@@ -741,6 +776,7 @@ class MainActivity : AppCompatActivity() {
                             width: max-content !important;
                             min-width: 100% !important;
                             transform: none !important;
+                            transition: none !important;
                         }
                         .mtv-phone-menu-shell > .mtv-phone-menu-home,
                         .mtv-phone-menu-shell > .mtv-phone-menu-action {
@@ -749,9 +785,11 @@ class MainActivity : AppCompatActivity() {
                             justify-content: center !important;
                             grid-row: 1 !important;
                             align-self: stretch !important;
-                            width: 34px !important;
-                            min-width: 34px !important;
-                            max-width: 34px !important;
+                            width: var(--mtv-side-width) !important;
+                            min-width: var(--mtv-side-width) !important;
+                            max-width: var(--mtv-side-width) !important;
+                            min-height: 40px !important;
+                            flex-shrink: 0 !important;
                             padding: 0 !important;
                             margin: 0 !important;
                             box-sizing: border-box !important;
@@ -779,6 +817,76 @@ class MainActivity : AppCompatActivity() {
                         .mtv-phone-menu-shell > .mtv-phone-menu-action:focus-visible {
                             outline: 1px solid #facc15 !important;
                             outline-offset: -1px;
+                        }
+                        /* 휴대폰의 웹 목록에서 확인된 5개 이동 버튼만 적용합니다.
+                           원래 링크, 활성/비활성 상태 및 색상은 변경하지 않습니다. */
+                        html.mtv-phone-layout .mtv-phone-pagination {
+                            display: grid !important;
+                            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)
+                                minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) !important;
+                            align-items: stretch !important;
+                            gap: clamp(3px, 1vw, 8px) !important;
+                            width: 100% !important;
+                            min-width: 0 !important;
+                            max-width: 540px !important;
+                            box-sizing: border-box !important;
+                            margin-inline: auto !important;
+                            padding-inline: 0 !important;
+                        }
+                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item {
+                            display: flex !important;
+                            align-items: center !important;
+                            justify-content: center !important;
+                            float: none !important;
+                            width: 100% !important;
+                            min-width: 0 !important;
+                            max-width: none !important;
+                            min-height: 40px !important;
+                            box-sizing: border-box !important;
+                            padding: 0 !important;
+                            margin: 0 !important;
+                            list-style: none !important;
+                            white-space: nowrap !important;
+                        }
+                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > a,
+                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > button,
+                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > span,
+                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > strong,
+                        html.mtv-phone-layout .mtv-phone-pagination > .mtv-page-item > div,
+                        html.mtv-phone-layout .mtv-phone-pagination > a.mtv-page-item,
+                        html.mtv-phone-layout .mtv-phone-pagination > button.mtv-page-item,
+                        html.mtv-phone-layout .mtv-phone-pagination > span.mtv-page-item,
+                        html.mtv-phone-layout .mtv-phone-pagination > strong.mtv-page-item {
+                            display: flex !important;
+                            align-items: center !important;
+                            justify-content: center !important;
+                            width: 100% !important;
+                            min-width: 0 !important;
+                            max-width: none !important;
+                            min-height: 40px !important;
+                            box-sizing: border-box !important;
+                            margin: 0 !important;
+                            padding: 5px 2px !important;
+                            font-size: clamp(13px, 3.8vw, 16px) !important;
+                            line-height: 1.25 !important;
+                            white-space: nowrap !important;
+                            text-overflow: clip !important;
+                        }
+                        /* 검색 기능은 그대로 두고 좁은 화면에서 닫기 버튼 공간을 확보합니다. */
+                        html.mtv-phone-layout #mtv-search-overlay .ewave-header__search,
+                        html.mtv-phone-layout #mtv-search-overlay form#search,
+                        html.mtv-phone-layout #mtv-search-overlay input[name="wd"] {
+                            min-width: 0 !important;
+                            box-sizing: border-box !important;
+                        }
+                        html.mtv-phone-layout #mtv-search-overlay .ewave-header__search,
+                        html.mtv-phone-layout #mtv-search-overlay input[name="wd"] {
+                            flex: 1 1 0 !important;
+                            width: auto !important;
+                        }
+                        html.mtv-phone-layout #mtv-search-overlay #mtv-search-close-btn {
+                            flex: 0 0 auto !important;
+                            white-space: nowrap !important;
                         }
                         html.mtv-phone-immersive .ewave-header {
                             display: none !important;
@@ -897,6 +1005,52 @@ class MainActivity : AppCompatActivity() {
 
                 // 휴대폰 전용: 가운데 기존 Swiper를 유지하고 홈/기능 버튼은 좌우에 고정합니다.
                 if ($phoneMenuEnabled && location.origin === 'https://meetgo20.top') {
+                    document.documentElement.classList.add('mtv-phone-layout');
+
+                    // 클래스명이 달라도 화면의 의미가 정확히 일치하는 5개 버튼만 선택합니다.
+                    // 기존 DOM을 복사하거나 이동시키지 않으므로 원본 회차/페이지 링크는 보존됩니다.
+                    function syncPhonePagination() {
+                        function label(el) {
+                            return (el.textContent || '').replace(/\s+/g, '');
+                        }
+                        function isPager(items) {
+                            if (items.length !== 5) return false;
+                            var labels = items.map(label);
+                            return /^(<<|«|≪|⟪|❮❮|‹‹)$/.test(labels[0]) &&
+                                /^(<|‹|❮|〈|⟨)$/.test(labels[1]) &&
+                                /^\d+[/／]\d+$/.test(labels[2]) &&
+                                /^(>|›|❯|〉|⟩)$/.test(labels[3]) &&
+                                /^(>>|»|≫|⟫|❯❯|››)$/.test(labels[4]) &&
+                                items.some(function(el) {
+                                    return el.matches('a[href],button') || !!el.querySelector('a[href],button');
+                                });
+                        }
+                        function visibleItems(row) {
+                            return Array.from(row.children).filter(function(el) {
+                                return getComputedStyle(el).display !== 'none';
+                            });
+                        }
+                        // 재렌더링되어 구조가 달라진 목록의 이전 표시를 제거합니다.
+                        document.querySelectorAll('.mtv-phone-pagination').forEach(function(row) {
+                            if (!isPager(visibleItems(row))) {
+                                row.classList.remove('mtv-phone-pagination');
+                                Array.from(row.children).forEach(function(el) { el.classList.remove('mtv-page-item'); });
+                            }
+                        });
+                        document.querySelectorAll('ul,ol,nav,div,p').forEach(function(row) {
+                            var all = Array.from(row.children);
+                            if (all.length < 5 || all.length > 30) return;
+                            // 숨겨진 PC용 페이지 번호가 섞여 있는 목록도 처리합니다.
+                            if (!all.some(function(el) { return /^\d+[/／]\d+$/.test(label(el)); })) return;
+                            // 숨겨진 PC/모바일 복제 메뉴를 강제로 표시하지 않습니다.
+                            if (getComputedStyle(row).display === 'none') return;
+                            var items = visibleItems(row);
+                            if (!isPager(items)) return;
+                            row.classList.add('mtv-phone-pagination');
+                            items.forEach(function(el) { el.classList.add('mtv-page-item'); });
+                        });
+                    }
+
                     function findPhonePlayer() {
                         var frames = Array.from(document.querySelectorAll('iframe'));
                         var found = frames.find(function(f) {
@@ -1015,15 +1169,23 @@ class MainActivity : AppCompatActivity() {
                         }
                         // 사이트 Swiper가 있으면 그대로 사용합니다. 미초기화 상태는 기본 가로 스크롤로 표시합니다.
                         var swiper = (list.parentElement && list.parentElement.swiper) || menu.swiper;
+                        if (swiper && swiper.destroyed) swiper = null;
                         shell.classList.toggle('mtv-phone-native-scroll', !swiper);
-                        if (swiper && typeof swiper.update === 'function' &&
-                            (created || shell.__mtvSwiper !== swiper || shell.__mtvMenuList !== list)) {
+                        var menuWidth = menu.clientWidth;
+                        if (swiper && typeof swiper.update === 'function' && !swiper.destroyed &&
+                            (created || shell.__mtvSwiper !== swiper || shell.__mtvMenuList !== list ||
+                             shell.__mtvMenuWidth !== menuWidth)) {
                             shell.__mtvSwiper = swiper;
                             shell.__mtvMenuList = list;
+                            shell.__mtvMenuWidth = menuWidth;
                             swiper.update();
                         }
                     }
-                    syncPhoneMenu();
+                    function syncPhoneLayout() {
+                        syncPhonePagination();
+                        syncPhoneMenu();
+                    }
+                    syncPhoneLayout();
                     if (!window.__mtvPhoneMenuObserver) {
                         var scheduled = false;
                         var observer = new MutationObserver(function() {
@@ -1031,12 +1193,27 @@ class MainActivity : AppCompatActivity() {
                             scheduled = true;
                             setTimeout(function() {
                                 scheduled = false;
-                                syncPhoneMenu();
+                                syncPhoneLayout();
                             }, 100);
                         });
                         observer.observe(document.documentElement, {childList:true, subtree:true});
                         window.__mtvPhoneMenuObserver = observer;
-                        window.addEventListener('popstate', syncPhoneMenu);
+                        window.addEventListener('popstate', syncPhoneLayout);
+                        // 기기 회전, 분할 화면 등에 대응해 Swiper의 폭도 다시 계산합니다.
+                        var resizeTimer = null;
+                        window.addEventListener('resize', function() {
+                            clearTimeout(resizeTimer);
+                            resizeTimer = setTimeout(function() {
+                                // 미디어 쿼리로 숨겨지는 원래 목록을 다시 판별합니다.
+                                document.querySelectorAll('.mtv-phone-pagination').forEach(function(row) {
+                                    row.classList.remove('mtv-phone-pagination');
+                                    Array.from(row.children).forEach(function(el) {
+                                        el.classList.remove('mtv-page-item');
+                                    });
+                                });
+                                syncPhoneLayout();
+                            }, 150);
+                        });
                     }
                 }
             })();
