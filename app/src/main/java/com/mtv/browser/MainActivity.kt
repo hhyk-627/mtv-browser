@@ -9,6 +9,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -40,6 +41,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var rootLayout: FrameLayout
     private lateinit var customViewContainer: FrameLayout
+    private lateinit var topBarFullscreenBtn: Button
     private lateinit var diagTriggerBtn: Button
     private lateinit var diagPanel: LinearLayout
     private lateinit var diagText: EditText
@@ -47,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isTvMode = false
+    private var isImmersionMode = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val targetUrl = "https://meetgo20.top/"
@@ -101,27 +104,70 @@ class MainActivity : AppCompatActivity() {
 
         val density = resources.displayMetrics.density
 
-        // 재생 화면(vod/play)에서만 보이는 [진단] 버튼 (상단 메뉴 아래 좌측/우측 방해 최소화)
-        diagTriggerBtn = Button(this).apply {
-            text = "진단"
-            textSize = 12f
-            setTextColor(Color.BLACK)
-            setBackgroundColor(Color.parseColor("#FACC15"))
-            setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
+        val fsBgNormal = GradientDrawable().apply {
+            setColor(Color.parseColor("#E6111827"))
+            cornerRadius = 10f
+            setStroke(2, Color.parseColor("#FACC15"))
+        }
+        val fsBgFocused = GradientDrawable().apply {
+            setColor(Color.parseColor("#FFFACC15"))
+            cornerRadius = 10f
+            setStroke(3, Color.WHITE)
+        }
+
+        // 상단 메뉴 바로 아래 배치되는 리모컨 대응 전체화면 버튼 (기존 겹침 오버레이 대체)
+        topBarFullscreenBtn = Button(this).apply {
+            text = "전체화면"
+            textSize = if (isTvMode) 14f else 12f
+            setTextColor(Color.WHITE)
+            background = fsBgNormal
+            setPadding((14 * density).toInt(), (4 * density).toInt(), (14 * density).toInt(), (4 * density).toInt())
+            isFocusable = true
+            isFocusableInTouchMode = false
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.END
-                setMargins(0, (86 * density).toInt(), (12 * density).toInt(), 0)
+                setMargins(0, (54 * density).toInt(), (10 * density).toInt(), 0)
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    background = fsBgFocused
+                    setTextColor(Color.BLACK)
+                } else {
+                    background = fsBgNormal
+                    setTextColor(Color.WHITE)
+                }
+            }
+            setOnClickListener {
+                triggerFullscreenFromButton()
+            }
+        }
+
+        // 앱 완성 전까지 유지하는 우측 하단 [진단] 버튼
+        diagTriggerBtn = Button(this).apply {
+            text = "진단"
+            textSize = 12f
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#FACC15"))
+            setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
+            isFocusable = true
+            isFocusableInTouchMode = false
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                setMargins(0, 0, (12 * density).toInt(), (16 * density).toInt())
             }
             setOnClickListener {
                 runDiagDump()
             }
         }
 
-        // 복사 가능한 진단 결과 패널
         diagPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#F2111827"))
@@ -180,6 +226,7 @@ class MainActivity : AppCompatActivity() {
 
         rootLayout.addView(webView)
         rootLayout.addView(customViewContainer)
+        rootLayout.addView(topBarFullscreenBtn)
         rootLayout.addView(diagTriggerBtn)
         rootLayout.addView(diagPanel)
 
@@ -218,8 +265,9 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                isImmersionMode = false
                 injectCleanupCssAndDom()
-                updateDiagButtonVisibility(url)
+                updatePlayButtonsVisibility(url)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -230,12 +278,17 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectCleanupCssAndDom()
-                updateDiagButtonVisibility(url)
+                updatePlayButtonsVisibility(url)
 
-                mainHandler.postDelayed({
-                    injectCleanupCssAndDom()
-                    updateDiagButtonVisibility(view?.url)
-                }, 1200)
+                // xiaoca.top iframe 로딩을 기다리며 베스트에포트 자동 재생 및 버튼 정리 재시도
+                val delays = listOf(800L, 1800L, 3200L)
+                for (delay in delays) {
+                    mainHandler.postDelayed({
+                        injectCleanupCssAndDom()
+                        tryBestEffortAutoPlay()
+                        updatePlayButtonsVisibility(view?.url)
+                    }, delay)
+                }
             }
         }
 
@@ -250,6 +303,7 @@ class MainActivity : AppCompatActivity() {
                 customViewContainer.addView(view)
                 customViewContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
+                topBarFullscreenBtn.visibility = View.GONE
                 diagTriggerBtn.visibility = View.GONE
                 diagPanel.visibility = View.GONE
                 hideSystemBars()
@@ -266,7 +320,7 @@ class MainActivity : AppCompatActivity() {
                 customViewCallback?.onCustomViewHidden()
                 webView.visibility = View.VISIBLE
                 showSystemBars()
-                updateDiagButtonVisibility(webView.url)
+                updatePlayButtonsVisibility(webView.url)
                 if (!isTvMode) {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
@@ -274,9 +328,124 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateDiagButtonVisibility(url: String?) {
-        val isPlay = url != null && (url.contains("vod/play/") || url.contains("/play/"))
-        diagTriggerBtn.visibility = if (isPlay && customView == null) View.VISIBLE else View.GONE
+    private fun isVodPlayUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return url.contains("vod/play/") || url.contains("/play/")
+    }
+
+    private fun updatePlayButtonsVisibility(url: String?) {
+        val isPlay = isVodPlayUrl(url)
+        val inCustomView = customView != null
+        topBarFullscreenBtn.visibility = if (isPlay && !inCustomView && !isImmersionMode) View.VISIBLE else View.GONE
+        diagTriggerBtn.visibility = if (isPlay && !inCustomView) View.VISIBLE else View.GONE
+    }
+
+    private fun triggerFullscreenFromButton() {
+        if (customView != null) {
+            webView.webChromeClient?.onHideCustomView()
+            return
+        }
+
+        val js = """
+            (function() {
+                var targetIframe = null;
+                document.querySelectorAll('iframe').forEach(function(f) {
+                    var src = f.src || '';
+                    var r = f.getBoundingClientRect();
+                    if (src.indexOf('xiaoca.top') !== -1 || (r.width > 200 && r.height > 120)) {
+                        targetIframe = f;
+                    }
+                });
+                if (targetIframe) {
+                    try {
+                        if (targetIframe.requestFullscreen) { targetIframe.requestFullscreen(); return 'iframe_fs'; }
+                        if (targetIframe.webkitRequestFullscreen) { targetIframe.webkitRequestFullscreen(); return 'iframe_fs'; }
+                    } catch (e) {}
+                }
+                var v = document.querySelector('video');
+                if (v) {
+                    try {
+                        if (v.requestFullscreen) { v.requestFullscreen(); return 'video_fs'; }
+                        if (v.webkitRequestFullscreen) { v.webkitRequestFullscreen(); return 'video_fs'; }
+                    } catch (e) {}
+                }
+                return 'fallback';
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(js) { res ->
+            if (res == "\"fallback\"") {
+                toggleImmersionMode()
+            }
+        }
+    }
+
+    private fun toggleImmersionMode() {
+        isImmersionMode = !isImmersionMode
+        if (isImmersionMode) {
+            topBarFullscreenBtn.visibility = View.GONE
+            hideSystemBars()
+            if (!isTvMode) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            val js = """
+                (function() {
+                    var header = document.querySelector('header, .ewave-header, [class*="header"]');
+                    if (header) header.style.setProperty('display', 'none', 'important');
+                    var pos = document.querySelector('.player-position');
+                    if (pos) pos.style.setProperty('display', 'none', 'important');
+                    var detail = document.querySelector('.ewave-player__detail');
+                    if (detail) detail.style.setProperty('display', 'none', 'important');
+                    var box = document.querySelector('.ewave-player__video');
+                    if (box) box.scrollIntoView({ behavior: 'instant', block: 'center' });
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js, null)
+        } else {
+            showSystemBars()
+            if (!isTvMode) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            val js = """
+                (function() {
+                    var header = document.querySelector('header, .ewave-header, [class*="header"]');
+                    if (header) header.style.removeProperty('display');
+                    var pos = document.querySelector('.player-position');
+                    if (pos) pos.style.removeProperty('display');
+                    var detail = document.querySelector('.ewave-player__detail');
+                    if (detail) detail.style.removeProperty('display');
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js, null)
+            updatePlayButtonsVisibility(webView.url)
+        }
+    }
+
+    private fun tryBestEffortAutoPlay() {
+        val js = """
+            (function() {
+                document.querySelectorAll('iframe').forEach(function(f) {
+                    var src = f.src || '';
+                    var r = f.getBoundingClientRect();
+                    if (src.indexOf('xiaoca.top') !== -1 || (r.width > 200 && r.height > 120)) {
+                        try { f.focus(); } catch (e) {}
+                    }
+                });
+                document.querySelectorAll('video').forEach(function(v) {
+                    v.setAttribute('autoplay', 'true');
+                    if (v.paused) {
+                        var p = v.play();
+                        if (p && p.catch) {
+                            p.catch(function() {
+                                v.muted = true;
+                                v.play().catch(function(){});
+                            });
+                        }
+                    }
+                });
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun runDiagDump() {
@@ -284,21 +453,19 @@ class MainActivity : AppCompatActivity() {
             (function() {
                 var keywords = ['새로고침', '공유', '이전', '다음'];
                 var matched = [];
-                document.querySelectorAll('a,button,div,span,li,p').forEach(function(el) {
+                document.querySelectorAll('a,button,div,span,li,p,ul').forEach(function(el) {
                     var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                     if (!txt) return;
                     var hit = keywords.some(function(k) { return txt.indexOf(k) !== -1; });
                     if (hit && txt.length < 80) {
                         var p = el.parentElement;
-                        var gp = p ? p.parentElement : null;
                         matched.push({
                             txt: txt,
                             tag: el.tagName,
                             cls: el.className || '',
                             parentTag: p ? p.tagName : '',
                             parentCls: p ? (p.className || '') : '',
-                            parentOuter: p ? p.outerHTML.slice(0, 300) : '',
-                            grandParentCls: gp ? (gp.className || '') : ''
+                            outer: el.outerHTML.slice(0, 260)
                         });
                     }
                 });
@@ -306,15 +473,11 @@ class MainActivity : AppCompatActivity() {
                     var r = f.getBoundingClientRect();
                     return { id: f.id || '', cls: f.className || '', src: f.src || '', w: Math.round(r.width), h: Math.round(r.height) };
                 });
-                var videos = Array.from(document.querySelectorAll('video')).map(function(v) {
-                    return { id: v.id || '', cls: v.className || '', src: v.currentSrc || v.src || '', paused: v.paused };
-                });
                 var payload = JSON.stringify({
                     url: location.href,
                     matchedCount: matched.length,
-                    matched: matched.slice(0, 12),
-                    iframes: iframes,
-                    videos: videos
+                    matched: matched.slice(0, 10),
+                    iframes: iframes
                 }, null, 2);
                 if (window.MtvDiag && window.MtvDiag.onDiagResult) {
                     window.MtvDiag.onDiagResult(payload);
@@ -334,6 +497,7 @@ class MainActivity : AppCompatActivity() {
                         .ewave-header__logo { display: none !important; }
                         .yk-pannela, .left_ban { display: none !important; }
                         a[href*="banner2"], a[href*="type/999"] { display: none !important; }
+                        .more-btn { display: none !important; }
                         iframe[src*="ad"], [class*="banner"], [id*="banner"],
                         [class*="ranking"], [id*="ranking"], .rank-box, .notice-bar,
                         [class*="popup"], [id*="popup"] {
@@ -465,6 +629,8 @@ class MainActivity : AppCompatActivity() {
                     diagPanel.visibility = View.GONE
                 } else if (customView != null) {
                     webView.webChromeClient?.onHideCustomView()
+                } else if (isImmersionMode) {
+                    toggleImmersionMode()
                 } else if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
@@ -475,12 +641,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (isTvMode && keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
-            webView.evaluateJavascript(
-                "var v=document.querySelector('video'); if(v){ if(v.paused) v.play(); else v.pause(); }",
-                null
-            )
-            return true
+        if (isTvMode) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_MENU -> {
+                    if (isVodPlayUrl(webView.url) || customView != null || isImmersionMode) {
+                        triggerFullscreenFromButton()
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    tryBestEffortAutoPlay()
+                    return true
+                }
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
