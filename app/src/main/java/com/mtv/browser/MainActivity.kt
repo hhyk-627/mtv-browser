@@ -278,13 +278,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectCleanupCssAndDom()
+                enableIframeAutoplayPermission()
                 updatePlayButtonsVisibility(url)
 
-                // xiaoca.top iframe 로딩을 기다리며 베스트에포트 자동 재생 및 버튼 정리 재시도
+                // xiaoca.top iframe 로딩을 기다리며 권한 적용 및 자동 재생 시도
                 val delays = listOf(800L, 1800L, 3200L)
                 for (delay in delays) {
                     mainHandler.postDelayed({
                         injectCleanupCssAndDom()
+                        enableIframeAutoplayPermission()
                         tryBestEffortAutoPlay()
                         updatePlayButtonsVisibility(view?.url)
                     }, delay)
@@ -421,6 +423,56 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // 외부 영상 iframe에 autoplay 권한을 위임합니다.
+    // 기존 iframe은 권한 속성을 적용한 뒤 한 번만 다시 로드하고,
+    // 이후 동적으로 추가되는 iframe도 MutationObserver로 감시합니다.
+    private fun enableIframeAutoplayPermission() {
+        val js = """
+            (function() {
+                function grantAutoplay(frame) {
+                    if (!frame || frame.tagName !== 'IFRAME') return;
+                    var src = frame.getAttribute('src') || '';
+                    var rect = frame.getBoundingClientRect();
+                    var isPlayer = src.indexOf('xiaoca.top') !== -1 ||
+                                   (rect.width > 200 && rect.height > 120);
+                    if (!isPlayer) return;
+
+                    var currentAllow = frame.getAttribute('allow') || '';
+                    var hasAutoplay = /(^|[;\s])autoplay([;\s]|$)/i.test(currentAllow);
+                    if (!hasAutoplay) {
+                        frame.setAttribute('allow', 'autoplay; fullscreen; picture-in-picture');
+                        frame.setAttribute('allowfullscreen', 'allowfullscreen');
+                        if (src && frame.getAttribute('data-mtv-autoplay-reloaded') !== '1') {
+                            frame.setAttribute('data-mtv-autoplay-reloaded', '1');
+                            frame.src = src;
+                        }
+                    }
+                }
+
+                document.querySelectorAll('iframe').forEach(grantAutoplay);
+
+                if (!window.__mtvAutoplayObserverInstalled) {
+                    window.__mtvAutoplayObserverInstalled = true;
+                    var observer = new MutationObserver(function(records) {
+                        records.forEach(function(record) {
+                            record.addedNodes.forEach(function(node) {
+                                if (node.nodeType !== 1) return;
+                                if (node.tagName === 'IFRAME') grantAutoplay(node);
+                                if (node.querySelectorAll) {
+                                    node.querySelectorAll('iframe').forEach(grantAutoplay);
+                                }
+                            });
+                        });
+                    });
+                    observer.observe(document.documentElement, { childList: true, subtree: true });
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    // 부모 페이지의 video만 직접 제어할 수 있습니다. xiaoca.top 내부 video는
+    // cross-origin이므로 직접 접근하지 않고 iframe 권한 위임과 focus만 시도합니다.
     private fun tryBestEffortAutoPlay() {
         val js = """
             (function() {
