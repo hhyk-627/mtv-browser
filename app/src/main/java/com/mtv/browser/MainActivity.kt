@@ -78,6 +78,9 @@ class MainActivity : AppCompatActivity() {
     private var isDestroyed = false
     private var appStopped = false
     private var documentStartSupported = false
+    private var legacyFireTv = false
+    private var legacyFireMaskGeneration = -1L
+    private val legacyFireHandler = Handler(Looper.getMainLooper())
     private var messageListenerSupported = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -459,7 +462,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.28"}catch(_:Exception){"1.0.28"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.29"}catch(_:Exception){"1.0.29"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -723,6 +726,7 @@ class MainActivity : AppCompatActivity() {
                 updateScreenAwake(url)
                 if (isTvMode) tvSpeedMenuOpen = false
                 pageGeneration++
+                beginLegacyFireMask()
                 mainPageUrl=url
                 if(returnListUrl!=null&&samePage(returnListUrl,url)){
                     restoringListGeneration=if(restoreReturnContent)pageGeneration else -1L
@@ -801,6 +805,7 @@ class MainActivity : AppCompatActivity() {
                     if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
                     webView.evaluateJavascript("if(window.__mtvFirstPosterPending && window.__mtvRefreshTv)window.__mtvRefreshTv(); window.__mtvTunePosters && window.__mtvTunePosters();",null)
                 }else refreshPageUi()
+                if (legacyFireTv) revealLegacyFireAfterLayout(url)
                 // 로딩 도중 뒤늦게 추가되는 메뉴/회차만 한 번 확인합니다.
                 val generation = pageGeneration
                 mainHandler.removeCallbacksAndMessages(null)
@@ -892,6 +897,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Only old Fire TV with no document-start support can expose unstyled site
+    // chrome before the fallback JS has been evaluated. Never block indefinitely.
+    private fun beginLegacyFireMask() {
+        if (!legacyFireTv || documentStartSupported || appStopped || isDestroyed) return
+        legacyFireHandler.removeCallbacksAndMessages(null)
+        val generation = pageGeneration
+        legacyFireMaskGeneration = generation
+        webView.alpha = 0f
+        legacyFireHandler.postDelayed({ finishLegacyFireMask(generation) }, 3000L)
+    }
+
+    private fun finishLegacyFireMask(generation: Long) {
+        if (legacyFireMaskGeneration != generation || generation < 0L) return
+        legacyFireMaskGeneration = -1L
+        legacyFireHandler.removeCallbacksAndMessages(null)
+        if (::webView.isInitialized && !isDestroyed) webView.alpha = 1f
+    }
+
+    private fun revealLegacyFireAfterLayout(url: String?) {
+        val generation = legacyFireMaskGeneration
+        if (generation < 0L || generation != pageGeneration || url != webView.url) return
+        // Queue after existing UI scripts; reveal only once cleanup and layout run.
+        webView.evaluateJavascript(
+            "!!document.getElementById('mtv-clean-style') && !!document.getElementById('mtv-early-style') && (document.documentElement.classList.contains('mtv-tv-layout') || document.documentElement.classList.contains('mtv-tv-header-fallback'))"
+        ) { ready ->
+            if (ready == "true" && generation == pageGeneration && generation == legacyFireMaskGeneration &&
+                url == webView.url && !isDestroyed && !appStopped) {
+                // Wait one short rendering opportunity; the independent timeout still wins.
+                legacyFireHandler.postDelayed({ finishLegacyFireMask(generation) }, 80L)
+            }
+        }
+    }
+
     private fun installPageUi(url: String?) {
         if (injectedGeneration == pageGeneration) return
         if (firstPartyUrl(url) == null) return
@@ -906,6 +944,7 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus="+holdMenuFocus+"; window.__mtvReturningToList="+(restoringListGeneration==pageGeneration)+";",null)
         if(isTablet)webView.evaluateJavascript("window.__mtvTabletSide="+sideLayout+";",null)
         if (sideLayout) webView.evaluateJavascript(tvUiScript(), null)
+        if (legacyFireTv) revealLegacyFireAfterLayout(url)
         if(restoringListGeneration==pageGeneration&&!isTvMode)webView.evaluateJavascript("window.__mtvRestoreListScroll && window.__mtvRestoreListScroll();",null)
     }
 
@@ -990,6 +1029,11 @@ class MainActivity : AppCompatActivity() {
     // 일반 evaluateJavascript는 최상위 문서에만 실행되므로 외부 플레이어에는 닿지 않습니다.
     private fun setupPlayback() {
         documentStartSupported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        // Fire OS 6 is Android 7.1. Feature checks, not Android version alone, decide
+        // whether the existing origin-scoped player bridge can be used.
+        val fireTv = isTvMode && (packageManager.hasSystemFeature("amazon.hardware.fire_tv") ||
+            Build.MANUFACTURER.equals("Amazon", ignoreCase = true))
+        legacyFireTv = fireTv && (Build.VERSION.SDK_INT < 28 || !documentStartSupported)
         messageListenerSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         nativeShell = messageListenerSupported
         if(!nativeShell)sideLayout=isTvMode
@@ -1660,6 +1704,7 @@ class MainActivity : AppCompatActivity() {
             // 플레이어 자체 전체화면은 사이트 원래 클릭 동작을 유지합니다.
             var mtvOuter = false;
             var mtvTv = $isTvMode, mtvTablet = $isTablet, mtvNative = $nativeShell;
+            var autoplayWindowMs = $legacyFireTv ? 40000 : 25000;
             var tvOsd = null, osdMode = '', hideTimer = null, seekTimer = null, seekTarget = null;
             var speedIndex = 1, speeds = [0.75,1,1.25,1.5,1.75,2], tvVideo = null;
             function clock(seconds) {
@@ -1675,12 +1720,34 @@ class MainActivity : AppCompatActivity() {
                 box.id='mtv-tv-playback-osd';
                 box.setAttribute('aria-hidden','true');
                 box.style.cssText='position:fixed;z-index:2147483646;left:5%;right:5%;bottom:5%;box-sizing:border-box;padding:16px 20px;background:rgba(10,10,10,.92);color:white;border-radius:10px;font:600 18px/1.5 sans-serif;pointer-events:none;display:none;box-shadow:0 3px 14px #000;';
-                box.innerHTML='<div id="mtv-osd-state" style="font-size:20px;margin-bottom:6px"></div><div style="display:flex;justify-content:space-between"><span id="mtv-osd-current"></span><span id="mtv-osd-total"></span></div><div style="height:7px;background:#555;border-radius:4px;margin:5px 0 12px;overflow:hidden"><div id="mtv-osd-bar" style="height:100%;width:0;background:#e7b962"></div></div><div id="mtv-osd-speed" style="display:none;gap:8px;flex-wrap:wrap;margin-bottom:8px"></div><div id="mtv-osd-help" style="font-size:14px;color:#ddd"></div>';
+                box.innerHTML='<div id="mtv-osd-state" style="font-size:20px;margin-bottom:6px"></div><div style="display:flex;justify-content:space-between"><span id="mtv-osd-current"></span><span id="mtv-osd-total"></span></div><div style="height:7px;background:#555;border-radius:4px;margin:5px 0 12px;overflow:hidden"><div id="mtv-osd-bar" style="height:100%;width:0;background:#e7b962"></div></div><div id="mtv-osd-speed" style="display:none;gap:8px;flex-wrap:wrap;margin-bottom:8px"></div><div id="mtv-osd-help" style="font-size:15px;color:#eee;display:flex;flex-wrap:wrap;align-items:center"></div>';
                 var parent=document.fullscreenElement || document.webkitFullscreenElement;
                 if (!parent || parent.tagName==='VIDEO' || parent.tagName==='IFRAME') parent=document.body;
                 parent.appendChild(box);
                 tvOsd=box;
                 return box;
+            }
+            function updateOsdHelp(mode) {
+                var help=tvOsd.querySelector('#mtv-osd-help');
+                if(help.getAttribute('data-mode')===mode)return;
+                help.setAttribute('data-mode',mode);
+                help.textContent='';
+                var groups=mode==='speed'?
+                    [['◀ ▶','속도 선택',''],['OK','적용',''],['뒤로','취소','']]:
+                    [['◀ ▶','10초 이동','길게: 빠른 탐색'],['OK','재생 / 일시정지',''],['▼','배속 선택','']];
+                groups.forEach(function(group,i){
+                    var item=document.createElement('div');
+                    item.style.cssText='display:flex;align-items:center;min-height:28px;margin:4px 22px 4px 0;padding-right:20px;white-space:nowrap;'+(i<groups.length-1?'border-right:1px solid #777;':'');
+                    var key=document.createElement('span');
+                    key.style.cssText='display:inline-block;color:#e7b962;border:1px solid #9c814c;border-radius:4px;padding:1px 7px;margin-right:8px;font-weight:700;';
+                    key.textContent=group[0];item.appendChild(key);
+                    var label=document.createElement('span');label.textContent=group[1];item.appendChild(label);
+                    if(group[2]){
+                        var sub=document.createElement('span');sub.style.cssText='font-size:12px;color:#bbb;margin-left:8px;';
+                        sub.textContent=group[2];item.appendChild(sub);
+                    }
+                    help.appendChild(item);
+                });
             }
             function updateTvOsd() {
                 if (!mtvTv || !mtvOuter || !osdMode || !tvOsd) return;
@@ -1705,8 +1772,7 @@ class MainActivity : AppCompatActivity() {
                         el.style.borderColor=i===speedIndex?'#fff2cb':'transparent';
                     });
                 }
-                tvOsd.querySelector('#mtv-osd-help').textContent=osdMode==='speed'?
-                    '◀ ▶ 속도 선택   확인 적용   뒤로 취소':'◀ ▶ 10초 이동 (길게 누르면 빠른 탐색)   확인 재생/일시정지   ▼ 배속';
+                updateOsdHelp(osdMode==='speed'?'speed':'info');
             }
             function changeOsd(mode) {
                 if (!mtvTv) return;
@@ -1750,7 +1816,8 @@ class MainActivity : AppCompatActivity() {
                 var target=seekableTarget(v,(seekTarget===null?v.currentTime:seekTarget)+delta);
                 if (target===null) {
                     changeOsd('info');
-                    if(tvOsd) tvOsd.querySelector('#mtv-osd-help').textContent='현재 영상의 탐색 범위를 확인할 수 없습니다.';
+                    if(tvOsd){var help=tvOsd.querySelector('#mtv-osd-help');help.removeAttribute('data-mode');
+                        help.textContent='현재 영상의 탐색 범위를 확인할 수 없습니다.';}
                     return;
                 }
                 seekTarget=target;
@@ -2066,7 +2133,7 @@ class MainActivity : AppCompatActivity() {
             function check() {
                 if (done || pending || document.hidden) return;
                 var v = selectVideo();
-                if (Date.now() - started >= 25000) {
+                if (Date.now() - started >= autoplayWindowMs) {
                     stop(); return;
                 }
                 if (!v || !hasSource(v)) return;
@@ -2135,7 +2202,7 @@ class MainActivity : AppCompatActivity() {
             window.addEventListener('pageshow',function(e){if(e.persisted){playerLeaving=false;}});
             timer = setInterval(function() {
                 // play() Promise가 오래 pending이어도 관찰 종료 시간을 넘기지 않습니다.
-                if (!done && Date.now() - started >= 25000) {
+                if (!done && Date.now() - started >= autoplayWindowMs) {
                     stop();
                 } else { check(); }
             }, 350);
@@ -2903,7 +2970,7 @@ class MainActivity : AppCompatActivity() {
             try {var navigation=performance.getEntriesByType('navigation')[0];isBackNavigation=isBackNavigation||!!navigation&&navigation.type==='back_forward';} catch(e){}
             try {history.scrollRestoration='manual';}catch(e){}
             var focusTargets=[], navigationRects=null, visibleTargets=null;
-            var clockTimer=0, initialRightFromMenu=null, lastDirectionAt=0;
+            var clockTimer=0, initialRightFromMenu=null, lastDirectionAt=0, returnCenterTimer=0;
 
             var categories = ['드라마','영화','예능','시사교양','애니'];
             // 2026-12-18 실제 웹사이트 구조: header#header-top.ewave-header__top,
@@ -3194,6 +3261,34 @@ class MainActivity : AppCompatActivity() {
                     else if(bottom>h-margin)window.scrollBy(0,bottom-h+margin);
                 }
                 return true;
+            }
+            // Center the saved TV poster AND its labels on list return only.
+            // Document scrolling naturally clamps the first/last rows.
+            function centerRestoredPoster(el) {
+                if(!remote||playPage||detailPage||searchPage||!el||el.dataset.mtvKind!=='poster'||
+                    document.activeElement!==el||document.hidden||window.__mtvNativeMenuHoldingFocus||
+                    !visible(el)||root.classList.contains('mtv-phone-immersive'))return;
+                var card=el.closest('.ewave-vodlist__box')||el.closest('.mtv-tv-grid-item')||
+                    el.closest('li')||el.closest('.mtv-tv-poster-host')||el;
+                var r=card.getBoundingClientRect(), top=r.top,bottom=r.bottom;
+                var detail=card.querySelector('.ewave-vodlist__detail');
+                if(detail)bottom=Math.max(bottom,detail.getBoundingClientRect().bottom);
+                var h=window.innerHeight||root.clientHeight;
+                if(h<=0||bottom<=top)return;
+                var delta=bottom-top>h-40?bottom-h+20:(top+bottom-h)/2;
+                if(Math.abs(delta)>2)window.scrollBy(0,Math.round(delta));
+            }
+            function cancelReturnCenter(){
+                if(returnCenterTimer)clearTimeout(returnCenterTimer);
+                returnCenterTimer=0;
+            }
+            function centerOnListReturn(el){
+                if(!remote||!isBackNavigation||playPage||detailPage||searchPage||el.dataset.mtvKind!=='poster')return;
+                cancelReturnCenter();
+                centerRestoredPoster(el);
+                // One bounded second check after layout/history restoration. No scroll
+                // tracking or repeat recentering; user key/click cancels this check.
+                returnCenterTimer=setTimeout(function(){returnCenterTimer=0;centerRestoredPoster(el);},320);
             }
             function scrollDetailEpisodeIntoView(el){
                 // Site's scrollable playlist or nested tab pane must move before document scroll.
@@ -3712,7 +3807,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if(initial&&menuIntent(all))return true;
                 var saved=savedFocus(all);
-                if(saved&&setFocus(saved))return true;
+                if(saved&&setFocus(saved)){if(initial)centerOnListReturn(saved);return true;}
                 if(isBackNavigation&&window.__mtvReturningToList&&document.readyState!=='complete')return false;
                 // 페이지 최초 진입 시 사이트/브라우저가 먼저 만든 포커스보다 명시적 목표를 우선.
                 var next=null;
@@ -3739,6 +3834,7 @@ class MainActivity : AppCompatActivity() {
                 return !!next&&setFocus(next);
             }
             window.__mtvRestoreTvFocus = restoreFocus;
+            if(remote)window.addEventListener('keydown',cancelReturnCenter,true);
             function spatial(from, list, direction) {
                 var r = rectOf(from), x = (r.left+r.right)/2, y=(r.top+r.bottom)/2;
                 var best=null, bestScore=Infinity;
@@ -3902,6 +3998,7 @@ class MainActivity : AppCompatActivity() {
                 }
             });
             document.addEventListener('click',function(e){
+                cancelReturnCenter();
                 if(e.target&&e.target.closest) {
                     var currentPage=e.target.closest('[data-mtv-kind="page"][aria-current="page"]');
                     if(currentPage){e.preventDefault();e.stopImmediatePropagation();return;}
@@ -3909,6 +4006,7 @@ class MainActivity : AppCompatActivity() {
                 remember();
             },true);
             window.addEventListener('pagehide',function(e) {
+                cancelReturnCenter();
                 remember();
                 if(clockTimer)clearTimeout(clockTimer);
                 clockTimer=0;visibleTargets=null;initialRightFromMenu=null;
@@ -4318,6 +4416,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         if (isTvMode && tvSpeedMenuOpen && tvFullscreenActive()) sendTvPlaybackKey("back")
         appStopped = true
+        finishLegacyFireMask(legacyFireMaskGeneration)
         firstPosterDestination=null
         updater.onStop()
         historyReturnHandler.removeCallbacksAndMessages(null)
@@ -4353,6 +4452,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
+        legacyFireHandler.removeCallbacksAndMessages(null)
         updater.close()
         historyReturnHandler.removeCallbacksAndMessages(null)
         chromeHandler.removeCallbacksAndMessages(null)
