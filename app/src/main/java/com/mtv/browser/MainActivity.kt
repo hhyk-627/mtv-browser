@@ -89,6 +89,16 @@ class MainActivity : AppCompatActivity() {
     private var playbackWaitScheduled = false
     private var playbackWaitBanner: android.widget.TextView? = null
     private var playbackWaitDialog: AlertDialog? = null
+    // A user-requested retry has its own deadline, even if no new player reports readiness.
+    private data class TvRetryAttempt(val id:Long,val url:String,var generation:Long=-1L)
+    private var tvRetrySequence=0L
+    private var tvRetryAttempt:TvRetryAttempt?=null
+    private val tvRetryHandler=Handler(Looper.getMainLooper())
+    private var tvRetryBanner:android.widget.TextView?=null
+    private var tvRetryDialog:AlertDialog?=null
+    private val listReturnHandler=Handler(Looper.getMainLooper())
+    private var listReturnProgressDest:String?=null
+    private var listReturnBanner:android.widget.TextView?=null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val historyReturnHandler = Handler(Looper.getMainLooper())
@@ -273,6 +283,8 @@ class MainActivity : AppCompatActivity() {
             webView.evaluateJavascript(nativeMenuScript(),null)
             android.widget.Toast.makeText(this,"메뉴를 불러오는 중입니다. 잠시 후 다시 선택하세요.",android.widget.Toast.LENGTH_SHORT).show();return
         }
+        clearTvRetry()
+        clearListReturnProgress()
         holdMenuFocus=isTvMode
         activeCategory=name
         updateChrome(dest)
@@ -469,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.30"}catch(_:Exception){"1.0.30"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.31"}catch(_:Exception){"1.0.31"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -734,6 +746,10 @@ class MainActivity : AppCompatActivity() {
                 if (isTvMode) tvSpeedMenuOpen = false
                 pageGeneration++
                 clearTvPlaybackWait()
+                tvRetryAttempt?.let{
+                    if(samePage(it.url,url))it.generation=pageGeneration else clearTvRetry()
+                }
+                if(listReturnProgressDest!=null&&!samePage(listReturnProgressDest,url))clearListReturnProgress()
                 tvPlayerBridgeReady = false
                 beginLegacyTvMask()
                 mainPageUrl=url
@@ -747,7 +763,7 @@ class MainActivity : AppCompatActivity() {
                     }else{restoringListGeneration=-1L;returnListUrl=null;returnNavigationAt=0L}
                 }else restoringListGeneration=-1L
                 playbackPageStartedAt = if (isTvMode && isVodPlayUrl(url)) android.os.SystemClock.elapsedRealtime() else 0L
-                if(playbackPageStartedAt>0L && documentStartSupported && messageListenerSupported)
+                if(playbackPageStartedAt>0L && documentStartSupported && messageListenerSupported && tvRetryAttempt==null)
                     playbackWaitGeneration=pageGeneration
                 backCheckPending = false
                 backCheckToken++
@@ -777,6 +793,7 @@ class MainActivity : AppCompatActivity() {
                 if (view?.url == url && !isDestroyed) {
                     if (!guardMainFrame(view, url)) return
                     blockedNavigationRecovery = false
+                    if(samePage(listReturnProgressDest,url))clearListReturnProgress()
                     prepareCachedListReturn(url)
                     if (playbackPageStartedAt > 0L) logTvPerf("video page visible: " + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
                     if (backNavigationStartedAt > 0L && !backPageVisible && samePage(backMetricDestination,url)) {
@@ -800,6 +817,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 if (view?.url != url || isDestroyed) return
                 if (!guardMainFrame(view, url)) return
+                if(samePage(listReturnProgressDest,url))clearListReturnProgress()
                 prepareCachedListReturn(url)
                 commitRoute(url)
                 updateScreenAwake(url)
@@ -980,7 +998,20 @@ class MainActivity : AppCompatActivity() {
         isTvMode && !isDestroyed && !appStopped && playbackWaitGeneration==generation &&
             pageGeneration==generation && isVodPlayUrl(webView.url) && samePage(mainPageUrl,webView.url)
 
-    private fun noteTvPlaybackStage(stage:String) {
+    private fun noteTvPlaybackStage(stage:String,retryEpoch:Long) {
+        tvRetryAttempt?.let{attempt->
+            // Same URL is insufficient: late signals from the abandoned document must not
+            // cancel the independent retry timer. Only the new document's epoch can do so.
+            if(attempt.generation==pageGeneration && retryEpoch==attempt.id &&
+                samePage(attempt.url,webView.url)){
+                tvPlayerBridgeReady=true
+                if(stage=="playing"){
+                    logTvPerf("retry player playing")
+                    clearTvRetry()
+                }
+            }
+            return
+        }
         if(stage=="playing"){tvPlayerBridgeReady=true;clearTvPlaybackWait();return}
         tvPlayerBridgeReady=true
         val generation=playbackWaitGeneration
@@ -1016,11 +1047,7 @@ class MainActivity : AppCompatActivity() {
             .setMessage("영상 연결이 20초 이상 지연되고 있습니다.")
             .setPositiveButton("다시 시도"){_,_->
                 if(validTvPlaybackWait(generation)&&samePage(url,webView.url)){
-                    clearTvPlaybackWait()
-                    if(customView!=null)playerChromeClient.onHideCustomView()
-                    else if(isImmersionMode)toggleImmersionMode()
-                    // Reload only the current episode. No automatic retry or history hop.
-                    webView.reload()
+                    beginTvRetry(url)
                 }
             }.setNegativeButton("계속 기다리기"){_,_->clearTvPlaybackWait()}
             .create()
@@ -1039,6 +1066,101 @@ class MainActivity : AppCompatActivity() {
         dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)?.requestFocus()
     }
 
+    private fun showNativeWaitBanner(message:String):android.widget.TextView {
+        val banner=android.widget.TextView(this).apply{
+            text=message;textSize=17f;setTextColor(Color.WHITE)
+            setBackgroundColor(0xe6222222.toInt());setPadding(dp(18),dp(10),dp(18),dp(10))
+            isFocusable=false;isClickable=false
+        }
+        rootLayout.addView(banner,FrameLayout.LayoutParams(-2,-2,android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL).apply{bottomMargin=dp(28)})
+        banner.bringToFront()
+        return banner
+    }
+
+    private fun clearTvRetry() {
+        tvRetryAttempt=null
+        tvRetryHandler.removeCallbacksAndMessages(null)
+        tvRetryBanner?.let{(it.parent as? ViewGroup)?.removeView(it)}
+        tvRetryBanner=null
+        val dialog=tvRetryDialog
+        tvRetryDialog=null
+        dialog?.dismiss()
+    }
+
+    private fun validTvRetry(attempt:TvRetryAttempt):Boolean =
+        isTvMode && !isDestroyed && !appStopped && tvRetryAttempt===attempt &&
+            isVodPlayUrl(attempt.url) && samePage(attempt.url,mainPageUrl)
+
+    private fun beginTvRetry(url:String) {
+        if(!isTvMode||isDestroyed||appStopped||!isVodPlayUrl(url)||!samePage(url,mainPageUrl))return
+        clearTvPlaybackWait()
+        clearTvRetry()
+        if(customView!=null)playerChromeClient.onHideCustomView()
+        else if(isImmersionMode)toggleImmersionMode()
+        val attempt=TvRetryAttempt(++tvRetrySequence,url)
+        tvRetryAttempt=attempt
+        tvPlayerBridgeReady=false
+        tvRetryBanner=showNativeWaitBanner("영상 다시 연결 중…")
+        // Timer is independent of main-frame load, iframe creation and player messages.
+        tvRetryHandler.postDelayed({
+            if(validTvRetry(attempt))showTvRetryTimeout(attempt)
+        },20000L)
+        logTvPerf("retry explicit episode load")
+        webView.evaluateJavascript("window.__mtvLeavePlayer && window.__mtvLeavePlayer();",null)
+        webView.stopLoading()
+        webView.loadUrl(url)
+    }
+
+    private fun cancelTvRetryAndReturn(attempt:TvRetryAttempt) {
+        if(!validTvRetry(attempt))return
+        if(customView!=null)playerChromeClient.onHideCustomView()
+        else if(isImmersionMode)toggleImmersionMode()
+        fullscreenExitAt=0L
+        lastBackNavigationAt=0L
+        navigateBack()
+    }
+
+    private fun showTvRetryTimeout(attempt:TvRetryAttempt) {
+        if(!validTvRetry(attempt))return
+        tvRetryBanner?.let{(it.parent as? ViewGroup)?.removeView(it)}
+        tvRetryBanner=null
+        // Do not stack dialogs over settings/search/history or the speed selector.
+        if(settingsDialog?.isShowing==true||watchHistoryDialog?.isShowing==true||
+            tvSearchDialog?.isShowing==true||tvSpeedMenuOpen){
+            tvRetryBanner=showNativeWaitBanner("연결 지연 · 뒤로가기로 목록 복귀")
+            return
+        }
+        val dialog=AlertDialog.Builder(this).setTitle("영상 연결 지연")
+            .setMessage("다시 연결한 뒤에도 20초 이상 지연되고 있습니다.")
+            .setPositiveButton("다시 시도"){_,_->if(validTvRetry(attempt))beginTvRetry(attempt.url)}
+            .setNegativeButton("목록으로 돌아가기"){_,_->cancelTvRetryAndReturn(attempt)}
+            .setNeutralButton("계속 기다리기"){_,_->clearTvRetry()}
+            .create()
+        dialog.setOnCancelListener{cancelTvRetryAndReturn(attempt)}
+        dialog.setOnDismissListener{if(tvRetryDialog===dialog)tvRetryDialog=null}
+        tvRetryDialog=dialog
+        dialog.show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)?.requestFocus()
+    }
+
+    private fun clearListReturnProgress() {
+        listReturnHandler.removeCallbacksAndMessages(null)
+        listReturnProgressDest=null
+        listReturnBanner?.let{(it.parent as? ViewGroup)?.removeView(it)}
+        listReturnBanner=null
+    }
+
+    private fun startListReturnProgress(dest:String) {
+        clearListReturnProgress()
+        listReturnProgressDest=dest
+        listReturnHandler.postDelayed({
+            if(!isDestroyed&&!appStopped&&samePage(listReturnProgressDest,dest))
+                listReturnBanner=showNativeWaitBanner("목록으로 돌아가는 중…")
+        },800L)
+        // Non-modal: never block the native menu or introduce another automatic load.
+        listReturnHandler.postDelayed({clearListReturnProgress()},12000L)
+    }
+
     private fun installPageUi(url: String?) {
         if (injectedGeneration == pageGeneration) return
         if (firstPartyUrl(url) == null) return
@@ -1049,6 +1171,11 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(listScrollScript(),null)
         injectCleanupCssAndDom()
         if (isVodPlayUrl(url)) ensurePhoneAutoplayPermission()
+        tvRetryAttempt?.let{
+            if(it.generation==pageGeneration&&samePage(it.url,url)){
+                webView.evaluateJavascript("window.__mtvRetryEpoch="+it.id+"; window.__mtvReportRetryPlaying && window.__mtvReportRetryPlaying();",null)
+            }
+        }
         if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
         webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus="+holdMenuFocus+"; window.__mtvReturningToList="+(restoringListGeneration==pageGeneration)+";",null)
         if(isTablet)webView.evaluateJavascript("window.__mtvTabletSide="+sideLayout+";",null)
@@ -1202,7 +1329,7 @@ class MainActivity : AppCompatActivity() {
                     val stage=state?.optString("stage").orEmpty()
                     val from=state?.optString("url").orEmpty()
                     if(stage in listOf("ready","play-request","playing","loadedmetadata","loadeddata","canplay","waiting","stalled")&&
-                        samePage(from,mainPageUrl)&&samePage(from,webView.url))noteTvPlaybackStage(stage)
+                        samePage(from,mainPageUrl)&&samePage(from,webView.url))noteTvPlaybackStage(stage,state?.optLong("retryEpoch",-1L) ?: -1L)
                     return@addWebMessageListener
                 }
                 when (message.data) {
@@ -1722,9 +1849,16 @@ class MainActivity : AppCompatActivity() {
             function notifyNative(value) {
                 if (window.MtvMenu) window.MtvMenu.postMessage(value);
             }
+            var retryPlaying=false;
             function notifyPlaybackState(stage){
-                if(mtvTvBridge)notifyNative('tv-playback-state:'+JSON.stringify({stage:stage,url:location.href}));
+                if(mtvTvBridge){
+                    if(stage==='playing')retryPlaying=true;
+                    notifyNative('tv-playback-state:'+JSON.stringify({stage:stage,url:location.href,retryEpoch:window.__mtvRetryEpoch||-1}));
+                }
             }
+            if(mtvTvBridge)window.__mtvReportRetryPlaying=function(){
+                if(retryPlaying)notifyPlaybackState('playing');
+            };
             function requestFallback() {
                 if (!outer || hadNative || fallbackRequested) return;
                 fallbackRequested = true;
@@ -4403,6 +4537,8 @@ class MainActivity : AppCompatActivity() {
         // Only main-frame callbacks reach here. Never inject MTV scripts into a
         // redirected foreign page. One recovery per blocked redirect chain.
         view?.stopLoading()
+        clearTvRetry()
+        clearListReturnProgress()
         if(isDestroyed||appStopped)return false
         showBlockedNavigation()
         // Do not auto-retry browser error or Safe Browsing warning pages.
@@ -4501,11 +4637,19 @@ class MainActivity : AppCompatActivity() {
             if(nativeShell&&isTvMode){activeCategory="홈";updateChrome(current);nativeMenuFocus()}
             return
         }
+        val retryReturn=tvRetryAttempt!=null
+        clearTvRetry()
+        clearListReturnProgress()
         lastBackNavigationAt=now
         firstPosterDestination=null
         backNavigationStartedAt=if(isTvMode)now else 0L
         backPageVisible=false
         val fromPlayback=isVodPlayUrl(current)
+        // Page age is a conservative proxy for long viewing; keep the verified history
+        // path for short sessions, but avoid restoring a potentially heavy renderer history
+        // entry after 5 minutes or when leaving a failed retry.
+        val longTvReturn=isTvMode&&fromPlayback&&playbackPageStartedAt>0L&&now-playbackPageStartedAt>=300000L
+        val directTvReturn=isTvMode&&fromPlayback&&(longTvReturn||retryReturn)
         val fromDetail=watchUrl(current.orEmpty(),"detail")!=null
         val fromWork=fromPlayback||fromDetail
         val previous=browseUrl?.takeIf{isListUrl(it)}
@@ -4530,7 +4674,12 @@ class MainActivity : AppCompatActivity() {
             if(nativeShell&&isTvMode)nativeMenuFocus()
         }
         updateChrome(dest)
-        val offset=if(fromPlayback)verifiedListHistoryOffset(dest,current) else null
+        if(directTvReturn){
+            startListReturnProgress(dest)
+            logTvPerf("back direct list route; long-view="+longTvReturn+"; retry="+retryReturn)
+            webView.stopLoading()
+        }
+        val offset=if(fromPlayback&&!directTvReturn)verifiedListHistoryOffset(dest,current) else null
         if(offset!=null){
             historyReturnTarget=dest
             logTvPerf("back verified list history offset="+offset)
@@ -4625,6 +4774,8 @@ class MainActivity : AppCompatActivity() {
         if (isTvMode && tvSpeedMenuOpen && tvFullscreenActive()) sendTvPlaybackKey("back")
         appStopped = true
         clearTvPlaybackWait()
+        clearTvRetry()
+        clearListReturnProgress()
         finishLegacyTvMask(legacyTvMaskGeneration)
         firstPosterDestination=null
         updater.onStop()
@@ -4662,6 +4813,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         isDestroyed = true
         clearTvPlaybackWait()
+        clearTvRetry()
+        clearListReturnProgress()
         legacyTvHandler.removeCallbacksAndMessages(null)
         updater.close()
         historyReturnHandler.removeCallbacksAndMessages(null)
