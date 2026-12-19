@@ -99,6 +99,15 @@ jobs:
           package, code, version = match.groups()
           if package != 'com.mtv.browser' or not re.fullmatch(r'\d{1,4}\.\d{1,4}\.\d{1,6}',version):
               raise ValueError('Unexpected package or version')
+          if 'application-debuggable' in badging:
+              raise ValueError('Refusing a debuggable release APK')
+          permission_dump = subprocess.check_output([os.environ['AAPT'], 'dump', 'permissions', str(apk)], text=True)
+          permissions = set(re.findall(r"uses-permission(?:-sdk-23)?: name='([^']+)'", permission_dump))
+          required = {'android.permission.INTERNET', 'android.permission.REQUEST_INSTALL_PACKAGES'}
+          allowed = required | {package + '.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'}
+          if not required.issubset(permissions) or not permissions <= allowed:
+              raise ValueError('Unexpected APK permissions: ' + repr(sorted(permissions)))
+          print('Release permissions verified:', ', '.join(sorted(permissions)))
           name = 'MTV-v'+version+'.apk'
           target = pathlib.Path('dist')/name
           shutil.copyfile(apk,target)
