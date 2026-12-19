@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isTvMode = false
     private var isImmersionMode = false
+    private var immersionRequestPending = false
     private var tvSpeedMenuOpen = false
     private var backCheckPending = false
     private var backCheckToken = 0L
@@ -78,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private var messageListenerSupported = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val historyReturnHandler = Handler(Looper.getMainLooper())
     private val targetUrl = "https://meetgo20.top/"
 
     private val adKeywords = listOf(
@@ -105,6 +107,9 @@ class MainActivity : AppCompatActivity() {
     private var holdMenuFocus = false
     private var browseUrl: String? = null
     private var browseCategory = "홈"
+    private var browseHistoryIndex = -1
+    private var browseHistoryUrl: String? = null
+    private var historyReturnTarget: String? = null
     private var searchPostUrl:String?=null
     private var searchPostData:ByteArray?=null
     private var mainPageUrl: String? = null
@@ -263,7 +268,7 @@ class MainActivity : AppCompatActivity() {
         if(webView.url==dest||(name=="홈"&&isHomeUrl(webView.url))){
             webView.evaluateJavascript("window.scrollTo(0,0); if(document.scrollingElement)document.scrollingElement.scrollTop=0;",null);return
         }
-        returnListUrl=null;returnNavigationAt=0L;restoringListGeneration=-1L
+        historyReturnHandler.removeCallbacksAndMessages(null);historyReturnTarget=null;returnListUrl=null;returnNavigationAt=0L;restoringListGeneration=-1L
         pendingMenuUrl=dest;pendingMenuTime=now;menuStartedAt=now
         if(isVodPlayUrl(webView.url))webView.evaluateJavascript("window.__mtvLeavePlayer ? window.__mtvLeavePlayer() : (window.__mtvPauseMedia && window.__mtvPauseMedia());",null)
         webView.loadUrl(dest)
@@ -434,7 +439,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.25"}catch(_:Exception){"1.0.25"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.26"}catch(_:Exception){"1.0.26"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         val checkVersion=actionLabel("최신 버전 확인"){
@@ -659,6 +664,17 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                val expected=historyReturnTarget
+                if(expected!=null){
+                    historyReturnHandler.removeCallbacksAndMessages(null)
+                    historyReturnTarget=null
+                    if(!samePage(expected,url)){
+                        logTvPerf("back history route mismatch; explicit list fallback")
+                        view?.stopLoading()
+                        view?.loadUrl(expected)
+                        return
+                    }
+                }
                 updateScreenAwake(url)
                 if (isTvMode) tvSpeedMenuOpen = false
                 pageGeneration++
@@ -682,6 +698,7 @@ class MainActivity : AppCompatActivity() {
                     if (!isTvMode && !isTablet) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
                 isImmersionMode = false
+                immersionRequestPending=false
                 if(customView!=null)playerChromeClient.onHideCustomView()
                 if(nativeShell){
                     if(restoringListGeneration==pageGeneration||isVodPlayUrl(url)||watchUrl(url.orEmpty(),"detail")!=null||Uri.parse(url.orEmpty()).path.orEmpty().contains("/vod/search")){
@@ -698,6 +715,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
                 if (view?.url == url && !isDestroyed) {
+                    prepareCachedListReturn(url)
                     if (playbackPageStartedAt > 0L) logTvPerf("video page visible: " + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
                     if (backNavigationStartedAt > 0L) {
                         logTvPerf("back page visible: " + (android.os.SystemClock.elapsedRealtime() - backNavigationStartedAt) + "ms")
@@ -718,6 +736,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (view?.url != url || isDestroyed) return
+                prepareCachedListReturn(url)
                 commitRoute(url)
                 updateScreenAwake(url)
                 installPageUi(url)
@@ -891,7 +910,8 @@ class MainActivity : AppCompatActivity() {
             restoreTvFocus()
             return
         }
-        if (!isVodPlayUrl(webView.url) || customView != null) return
+        if (!isVodPlayUrl(webView.url) || customView != null || immersionRequestPending) return
+        immersionRequestPending=true
         val generation = pageGeneration
         webView.evaluateJavascript("""
             (function() {
@@ -904,6 +924,7 @@ class MainActivity : AppCompatActivity() {
                 return true;
             })();
         """.trimIndent()) { result ->
+            if(generation==pageGeneration)immersionRequestPending=false
             if (result == "true" && generation == pageGeneration && customView == null && !isImmersionMode && !isDestroyed) {
                 isImmersionMode = true
                 updateChrome(webView.url)
@@ -978,6 +999,7 @@ class MainActivity : AppCompatActivity() {
                     "tv-speed-open" -> if (isTvMode && tvFullscreenActive()) tvSpeedMenuOpen = true
                     "tv-speed-closed" -> if (isTvMode) tvSpeedMenuOpen = false
                     "tablet-fullscreen" -> if(isTablet&&customView==null&&!isImmersionMode)toggleImmersionMode()
+                    "touch-fullscreen" -> if(!isTvMode&&customView==null&&!isImmersionMode)toggleImmersionMode()
                     "fullscreen-fallback" -> if (customView == null && !isImmersionMode) toggleImmersionMode()
                     "fullscreen-exit" -> {
                         if (customView != null) playerChromeClient.onHideCustomView()
@@ -1501,8 +1523,8 @@ class MainActivity : AppCompatActivity() {
                     var delta=event.data.value;
                     if(typeof delta==='number'&&Number.isFinite(delta))window.scrollBy(0,Math.max(-160,Math.min(160,delta)));
                 }
-                if (mtvTablet && event.data.mtv === 'tablet-fullscreen' && !outer && !document.fullscreenElement && !document.webkitFullscreenElement && window.MtvMenu)
-                    notifyNative('tablet-fullscreen');
+                if (!mtvTvBridge && event.data.mtv === 'touch-fullscreen' && !outer && !document.fullscreenElement && !document.webkitFullscreenElement && window.MtvMenu)
+                    notifyNative('touch-fullscreen');
                 if (event.data.mtv === 'player-ready') {
                     post('outer-fullscreen', outer);
                     if(mtvTvBridge)notifyNative('tv-player-ready:0');
@@ -1778,12 +1800,12 @@ class MainActivity : AppCompatActivity() {
             });
             function exitOuter(e) {
                 if (!e.target || !e.target.closest || !e.target.closest(mtvFsSelector)) return;
-                if(!mtvOuter&&(!mtvTablet||!mtvNative||document.fullscreenElement||document.webkitFullscreenElement))return;
+                if(!mtvOuter&&(mtvTv||!mtvNative||document.fullscreenElement||document.webkitFullscreenElement))return;
                 if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 if(!mtvOuter){
-                    window.parent.postMessage({mtv:'tablet-fullscreen'},'https://meetgo20.top');
+                    window.parent.postMessage({mtv:'touch-fullscreen'},'https://meetgo20.top');
                     return;
                 }
                 mtvOuter = false;
@@ -1793,22 +1815,61 @@ class MainActivity : AppCompatActivity() {
             }
             document.addEventListener('click', exitOuter, true);
             document.addEventListener('keydown', exitOuter, true);
-            // Inline touch policy: surface taps play/pause, vertical drags scroll the parent,
-            // horizontal drags are ignored. The actual control bar and its seek slider are unchanged.
+            // Phone/tablet surface policy, both inline and fullscreen. Native system Back
+            // is not intercepted; the player does not receive surface swipe-to-seek events.
             if(!mtvTv){
-                var gesture=null, pointerId=null, suppressTapUntil=0;
-                var controls='.art-bottom,.art-controls,.art-control,[class*=art-control-],.art-progress,.art-settings,.art-setting,.art-contextmenus,.art-volume,.art-lock,button,a,input,select,[role="slider"],[role="button"]';
+                var gesture=null, pointerId=null, suppressTapUntil=0, suppressTarget=null;
+                var shownPlayer=null, controlsTimer=null;
+                var controls='.art-bottom,.art-controls,.art-control,[class*=art-control-]:not(.art-video-player),.art-progress,.art-settings,.art-setting,.art-contextmenus,.art-volume,.art-lock,button,a,input,select,[role="slider"],[role="button"]';
                 function inlineMode(){
                     return !mtvOuter&&!document.fullscreenElement&&!document.webkitFullscreenElement;
                 }
+                function playerOf(t){return t&&t.closest?t.closest('.art-video-player'):null;}
+                function barVisible(player){
+                    if(!player||!player.classList||!player.querySelector)return false;
+                    if(player.classList.contains('mtv-controls-visible'))return true;
+                    var bar=player.querySelector('.art-bottom');
+                    if(!bar)return false;
+                    try{
+                        var css=getComputedStyle(bar);
+                        return css.display!=='none'&&css.visibility!=='hidden'&&Number(css.opacity)>0.55;
+                    }catch(e){return player.classList.contains('art-control-show')||player.classList.contains('art-hover');}
+                }
+                function clearControls(){
+                    if(controlsTimer!==null){clearTimeout(controlsTimer);controlsTimer=null;}
+                    if(shownPlayer&&shownPlayer.classList)shownPlayer.classList.remove('mtv-controls-visible');
+                    shownPlayer=null;
+                }
+                function revealControls(player,v){
+                    if(!player||!player.classList||!player.querySelector('.art-bottom'))return false;
+                    if(shownPlayer!==player){clearControls();shownPlayer=player;}
+                    player.classList.add('mtv-controls-visible');
+                    if(controlsTimer!==null)clearTimeout(controlsTimer);
+                    function hideWhenIdle(){
+                        controlsTimer=null;
+                        if(shownPlayer!==player||!v||v.paused)return;
+                        // Don't hide an open settings panel; check again after it closes.
+                        if(player.classList.contains('art-setting-show')||player.classList.contains('art-settings-show')){
+                            controlsTimer=setTimeout(hideWhenIdle,1000);return;
+                        }
+                        player.classList.remove('mtv-controls-visible');shownPlayer=null;
+                    }
+                    controlsTimer=setTimeout(hideWhenIdle,3000);
+                    return true;
+                }
                 function surface(t){
-                    if(!t||!t.closest||t.closest(controls))return false;
-                    return !!t.closest('.art-video-player')&&!!t.closest('video,.art-video,.art-mask,.art-poster,.art-state,.art-video-player');
+                    var player=playerOf(t);
+                    if(!player||!t.closest)return false;
+                    if(t.closest(controls)){
+                        // Invisible seek/control elements must not receive accidental taps.
+                        // Visible controls always retain the original handling.
+                        if(!t.closest('.art-bottom')||barVisible(player))return false;
+                    }
+                    return true;
                 }
                 function swallow(e){if(e.cancelable)e.preventDefault();e.stopImmediatePropagation();}
-                // Capture pointer events too: Artplayer may attach its own pointer gestures.
                 window.addEventListener('pointerdown',function(e){
-                    if(e.pointerType==='touch'&&inlineMode()&&surface(e.target)){
+                    if(e.pointerType==='touch'&&surface(e.target)){
                         pointerId=e.pointerId;e.stopImmediatePropagation();
                     }
                 },true);
@@ -1822,21 +1883,24 @@ class MainActivity : AppCompatActivity() {
                 function coordinate(t,key){return Number.isFinite(t['screen'+key])?t['screen'+key]:t['client'+key];}
                 window.addEventListener('touchstart',function(e){
                     if(gesture){gesture.mode='cancel';swallow(e);return;}
-                    if(!inlineMode()||!surface(e.target)||e.touches.length!==1)return;
-                    var t=e.touches[0],x=coordinate(t,'X'),y=coordinate(t,'Y');
-                    gesture={id:t.identifier,x:x,y:y,lastY:y,mode:'pending',at:Date.now()};
-                    stop();swallow(e);
+                    if(!surface(e.target)){suppressTapUntil=0;suppressTarget=null;return;}
+                    if(e.touches.length!==1)return;
+                    var t=e.touches[0],x=coordinate(t,'X'),y=coordinate(t,'Y'),player=playerOf(e.target);
+                    gesture={id:t.identifier,x:x,y:y,lastY:y,mode:'pending',at:Date.now(),
+                        inline:inlineMode(),player:player,wasVisible:barVisible(player),target:e.target};
+                    // Revealing controls or scrolling must not cancel a pending autoplay request.
+                    swallow(e);
                 },{capture:true,passive:false});
                 window.addEventListener('touchmove',function(e){
                     if(!gesture)return;
                     var g=gesture;
                     swallow(e);
-                    if(!inlineMode()||e.touches.length!==1){g.mode='cancel';return;}
+                    if(g.inline!==inlineMode()||e.touches.length!==1){g.mode='cancel';return;}
                     var t=Array.from(e.touches).find(function(t){return t.identifier===g.id;});
                     if(!t)return;
                     var x=coordinate(t,'X'),y=coordinate(t,'Y'),dx=x-g.x,dy=y-g.y;
                     if(g.mode==='pending'&&Math.max(Math.abs(dx),Math.abs(dy))>=12)
-                        g.mode=Math.abs(dy)>Math.abs(dx)*1.15?'scroll':'ignore';
+                        g.mode=g.inline&&Math.abs(dy)>Math.abs(dx)*1.15?'scroll':'ignore';
                     if(g.mode==='scroll'){
                         var delta=g.lastY-y;
                         if(delta)window.parent.postMessage({mtv:'inline-scroll',value:Math.max(-160,Math.min(160,delta))},'https://meetgo20.top');
@@ -1846,27 +1910,44 @@ class MainActivity : AppCompatActivity() {
                 function touchEnd(e){
                     if(!gesture)return;
                     var g=gesture;gesture=null;swallow(e);
-                    suppressTapUntil=Date.now()+450;
+                    suppressTapUntil=Date.now()+450;suppressTarget=g.target;
                     var t=e.changedTouches&&Array.from(e.changedTouches).find(function(t){return t.identifier===g.id;});
-                    if(e.type!=='touchend'||!inlineMode()||g.mode!=='pending'||!t||Date.now()-g.at>450||
+                    if(e.type!=='touchend'||g.inline!==inlineMode()||g.mode!=='pending'||!t||Date.now()-g.at>450||
                         Math.max(Math.abs(coordinate(t,'X')-g.x),Math.abs(coordinate(t,'Y')-g.y))>=12)return;
-                    var v=selectVideo();
-                    if(v){if(v.paused||v.ended)safePlay(v);else v.pause();}
+                    var v=g.player&&g.player.querySelector?g.player.querySelector('video'):null;
+                    if(!v)v=selectVideo();
+                    if(!v)return;
+                    // On a normal surface, first tap only reveals controls; once visible,
+                    // another tap toggles the video. Keep the direct controls operational.
+                    // If the unknown player has no Artplayer bar, keep simple play/pause fallback.
+                    var revealed=revealControls(g.player,v);
+                    if(g.wasVisible||!revealed){
+                        stop();
+                        if(v.paused||v.ended)safePlay(v);else v.pause();
+                        if(revealed)revealControls(g.player,v);
+                    }
                 }
                 window.addEventListener('touchend',touchEnd,{capture:true,passive:false});
                 window.addEventListener('touchcancel',touchEnd,{capture:true,passive:false});
                 window.addEventListener('click',function(e){
-                    if(inlineMode()&&Date.now()<suppressTapUntil&&surface(e.target))swallow(e);
+                    if(Date.now()<suppressTapUntil&&(surface(e.target)||e.target===suppressTarget))swallow(e);
                 },true);
-                if(mtvTablet){
-                    function videoFit(){
-                        if(!document.documentElement)return false;
-                        var style=document.createElement('style');
-                        style.textContent='html.mtv-tablet-outer,html.mtv-tablet-outer body{background:#000!important;overflow:hidden!important}html.mtv-tablet-outer video{object-fit:contain!important}';
-                        (document.head||document.documentElement).appendChild(style);return true;
-                    }
-                    if(!videoFit())document.addEventListener('DOMContentLoaded',videoFit,{once:true});
+                // If the actual play button is used, re-arm the custom control timeout.
+                document.addEventListener('playing',function(e){
+                    if(shownPlayer&&e.target&&e.target.tagName==='VIDEO'&&shownPlayer.contains(e.target))revealControls(shownPlayer,e.target);
+                },true);
+                window.addEventListener('pagehide',clearControls);
+                function installTouchStyle(){
+                    if(!document.documentElement)return false;
+                    if(document.getElementById('mtv-touch-style'))return true;
+                    var style=document.createElement('style');style.id='mtv-touch-style';
+                    // Artplayer renders an opacity/translation-controlled bar. A separate class
+                    // does not overwrite the site's own control-show state machine.
+                    style.textContent='.art-video-player.mtv-controls-visible .art-bottom{opacity:1!important;visibility:visible!important}.art-video-player.mtv-controls-visible .art-controls,.art-video-player.mtv-controls-visible .art-progress{transform:translateY(0)!important}';
+                    if(mtvTablet)style.textContent+='html.mtv-tablet-outer,html.mtv-tablet-outer body{background:#000!important;overflow:hidden!important}html.mtv-tablet-outer video{object-fit:contain!important}';
+                    (document.head||document.documentElement).appendChild(style);return true;
                 }
+                if(!installTouchStyle())document.addEventListener('DOMContentLoaded',installTouchStyle,{once:true});
             }
             window.parent.postMessage({mtv:'player-ready'}, 'https://meetgo20.top');
 
@@ -1962,8 +2043,23 @@ class MainActivity : AppCompatActivity() {
                 // Let WebView release decoder/network buffers as the document is discarded;
                 // do not call load() or mutate media src during navigation.
             }
-            window.addEventListener('pagehide',leavePlayback);
-            window.addEventListener('pageshow',function(e){if(e.persisted)playerLeaving=false;});
+            var mediaReleased=false;
+            window.addEventListener('pagehide',function(e){
+                leavePlayback();
+                if(!mtvTv||e.persisted||mediaReleased)return;
+                mediaReleased=true;
+                // A discarded TV iframe no longer needs HLS/MSE buffers or the decoder.
+                // Don't touch the source while still in a live/bfcached playback document.
+                var old=selectVideo();
+                if(old)try{
+                    if(old.srcObject)old.srcObject=null;
+                    old.removeAttribute('src');
+                    old.querySelectorAll('source[src]').forEach(function(n){n.removeAttribute('src');});
+                    old.load();
+                }catch(ignore){}
+                tvVideo=null;
+            });
+            window.addEventListener('pageshow',function(e){if(e.persisted){playerLeaving=false;mediaReleased=false;}});
             timer = setInterval(function() {
                 // play() Promise가 오래 pending이어도 관찰 종료 시간을 넘기지 않습니다.
                 if (!done && Date.now() - started >= 25000) {
@@ -2999,7 +3095,9 @@ class MainActivity : AppCompatActivity() {
                 if (!visible(el)) return false;
                 try { el.focus({preventScroll:true}); } catch(e) { el.focus(); }
                 if (document.activeElement!==el) return false;
-                var scrollEl=el.closest('.mtv-tv-search-row,.mtv-tv-poster-host') || el;
+                var poster=el.dataset.mtvKind==='poster';
+                var scrollEl=poster?(el.closest('.ewave-vodlist__box')||el.closest('.mtv-tv-grid-item')||el.closest('li')||el.closest('.mtv-tv-poster-host')||el):
+                    (el.closest('.mtv-tv-search-row,.mtv-tv-poster-host') || el);
                 var strip=el.closest('.mtv-tv-episode-strip');
                 if (strip) scrollEpisodeIntoView(el,strip);
                 if(el.dataset.mtvKind==='episode-original')scrollDetailEpisodeIntoView(el);
@@ -3009,10 +3107,18 @@ class MainActivity : AppCompatActivity() {
                     if (er.bottom>pr.bottom) panel.scrollTop+=er.bottom-pr.bottom+6;
                     if (er.top<pr.top) panel.scrollTop-=pr.top-er.top+6;
                 } else {
-                    var r=scrollEl.getBoundingClientRect(), h=window.innerHeight||document.documentElement.clientHeight, margin=12;
-                    // 검색 결과/포스터 전체를 기준으로 화면을 이동하고, 버튼만 보이는 위치에서 멈추지 않습니다.
-                    if(r.top<margin || r.height>h-2*margin) window.scrollBy(0,r.top-margin);
-                    else if(r.bottom>h-margin) window.scrollBy(0,r.bottom-h+margin);
+                    var r=scrollEl.getBoundingClientRect(), h=window.innerHeight||document.documentElement.clientHeight, margin=poster?20:12;
+                    var top=r.top,bottom=r.bottom;
+                    if(poster){
+                        // A floated detail block can exceed the wrapper's own box.
+                        var detail=scrollEl.querySelector('.ewave-vodlist__detail');
+                        if(detail){var dr=detail.getBoundingClientRect();bottom=Math.max(bottom,dr.bottom);}
+                    }
+                    if(poster&&bottom-top>h-2*margin){
+                        // On exceptionally short screens, prioritize the selected title.
+                        if(bottom>h-margin||bottom<margin)window.scrollBy(0,bottom-h+margin);
+                    }else if(top<margin||bottom-top>h-2*margin)window.scrollBy(0,top-margin);
+                    else if(bottom>h-margin)window.scrollBy(0,bottom-h+margin);
                 }
                 return true;
             }
@@ -3897,12 +4003,45 @@ class MainActivity : AppCompatActivity() {
         if(isListUrl(url)){
             browseUrl=url
             if(isHomeUrl(url))browseCategory="홈" else browseCategory=activeCategory
+            if(isTvMode){
+                // The committed main-frame page must match the browser's actual current item.
+                val history=webView.copyBackForwardList()
+                val item=history.currentItem
+                if(item!=null&&samePage(item.url,url)){
+                    browseHistoryIndex=history.currentIndex
+                    browseHistoryUrl=url
+                }else{browseHistoryIndex=-1;browseHistoryUrl=null}
+            }
         }
         if(returnListUrl!=null&&samePage(returnListUrl,url)){
             // Keep restoringListGeneration for UI installation even after unlocking Back.
             returnListUrl=null;returnNavigationAt=0L
         }
     }
+    private fun prepareCachedListReturn(url:String?) {
+        if(historyReturnTarget==null||!samePage(historyReturnTarget,url))return
+        historyReturnHandler.removeCallbacksAndMessages(null)
+        historyReturnTarget=null
+        pageGeneration++
+        injectedGeneration=-1L
+        restoringListGeneration=pageGeneration
+        holdMenuFocus=false
+        playbackPageStartedAt=0L
+    }
+
+    private fun verifiedListHistoryOffset(dest:String,current:String?):Int? {
+        if(!isTvMode||!isVodPlayUrl(current)||isSearchUrl(dest)||!samePage(browseHistoryUrl,dest))return null
+        val history=webView.copyBackForwardList()
+        val currentIndex=history.currentIndex
+        val index=browseHistoryIndex
+        if(index<0||index>=currentIndex||index>=history.size)return null
+        if(!samePage(history.currentItem?.url,current)||!samePage(history.getItemAtIndex(index)?.url,dest))return null
+        // Jump directly to the exact recorded list entry. Never take a blind one-step Back
+        // through episode/iframe history. Search POST and uncertain records use explicit loads.
+        val offset=index-currentIndex
+        return offset.takeIf{webView.canGoBackOrForward(it)}
+    }
+
     private fun navigateBack() {
         val now=android.os.SystemClock.elapsedRealtime()
         if(returnListUrl!=null&&now-returnNavigationAt<8000L)return
@@ -3935,8 +4074,32 @@ class MainActivity : AppCompatActivity() {
             if(nativeShell&&isTvMode)nativeMenuFocus()
         }
         updateChrome(dest)
-        // Always navigate explicitly, never replay an embedded player's back-forward entries.
-        // Preserve the original search form request when its result has a POST-only URL.
+        val offset=if(fromPlayback)verifiedListHistoryOffset(dest,current) else null
+        if(offset!=null){
+            historyReturnTarget=dest
+            logTvPerf("back verified list history offset="+offset)
+            try{
+                webView.goBackOrForward(offset)
+                // Do not race a legitimate slow load: fallback only if no main-frame
+                // start/commit/finish acknowledged the requested history restoration.
+                historyReturnHandler.postDelayed({
+                    if(!isDestroyed&&!appStopped&&samePage(historyReturnTarget,dest)){
+                        if(samePage(webView.url,dest)){
+                            prepareCachedListReturn(dest)
+                            commitRoute(dest);updateScreenAwake(dest);updateChrome(dest)
+                            installPageUi(dest);refreshPageUi();restoreTvFocus()
+                        }else{
+                            historyReturnTarget=null
+                            logTvPerf("back history no acknowledgement; explicit list fallback")
+                            webView.loadUrl(dest)
+                        }
+                    }
+                },2200L)
+                return
+            }catch(e:Exception){historyReturnTarget=null}
+        }
+        // Keep the established explicit list routing and POST restoration fallback.
+        if(isTvMode)logTvPerf("back explicit list load")
         val post=searchPostData
         if(fromWork&&post!=null&&isSearchUrl(dest)&&samePage(searchPostUrl,dest))webView.postUrl(dest,post)
         else webView.loadUrl(dest)
@@ -3988,6 +4151,8 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         if (isTvMode && tvSpeedMenuOpen && tvFullscreenActive()) sendTvPlaybackKey("back")
         appStopped = true
+        historyReturnHandler.removeCallbacksAndMessages(null)
+        if(historyReturnTarget!=null){historyReturnTarget=null;returnListUrl=null;returnNavigationAt=0L}
         chromeHandler.removeCallbacksAndMessages(null)
         settingsDialog?.dismiss()
         tvSearchDialog?.dismiss()
@@ -4019,6 +4184,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
+        historyReturnHandler.removeCallbacksAndMessages(null)
         chromeHandler.removeCallbacksAndMessages(null)
         settingsDialog?.dismiss()
         tvSearchDialog?.dismiss()
