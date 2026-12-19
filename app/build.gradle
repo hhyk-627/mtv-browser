@@ -11,13 +11,26 @@ android {
         applicationId "com.mtv.browser"
         minSdk 24
         targetSdk 34
-        versionCode 26
-        versionName "1.0.26"
+        versionCode 27
+        versionName "1.0.27"
     }
 
+    // Release signing material is injected by CI only. Never commit any keystore.
+    def signingPath = System.getenv('MTV_KEYSTORE_PATH')
+    signingConfigs {
+        if (signingPath) {
+            mtvRelease {
+                storeFile file(signingPath)
+                storePassword System.getenv('MTV_STORE_PASSWORD')
+                keyAlias System.getenv('MTV_KEY_ALIAS')
+                keyPassword System.getenv('MTV_KEY_PASSWORD')
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
+            if (signingPath) signingConfig signingConfigs.mtvRelease
         }
     }
     compileOptions {
