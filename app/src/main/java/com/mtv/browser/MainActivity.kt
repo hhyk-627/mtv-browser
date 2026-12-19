@@ -117,6 +117,7 @@ class MainActivity : AppCompatActivity() {
     private var searchPostUrl:String?=null
     private var searchPostData:ByteArray?=null
     private var mainPageUrl: String? = null
+    private var blockedNavigationRecovery = false
     private var returnListUrl: String? = null
     private var restoreReturnContent = false
     private var returnNavigationAt = 0L
@@ -229,8 +230,7 @@ class MainActivity : AppCompatActivity() {
         }
     private fun validMenuUrl(raw: String): String? {
         if (raw.length !in 1..2048) return null
-        val u=Uri.parse(raw)
-        if(u.scheme!="https"||u.host!="meetgo20.top"||u.userInfo!=null||(u.port!=-1&&u.port!=443))return null
+        val u=firstPartyUrl(raw)?:return null
         if(!Regex("^/(?:index[.]php/)?vod/(?:show|type)(?:/|$)").containsMatchIn(u.path.orEmpty()))return null
         return u.buildUpon().fragment(null).build().toString()
     }
@@ -459,7 +459,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.27"}catch(_:Exception){"1.0.27"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.28"}catch(_:Exception){"1.0.28"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -599,6 +599,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootLayout)
 
         setupWebView()
+        updater.cleanupAfterInstall()
         buildNativeChrome()
         saveWatchHistory(readWatchHistory())
         setupBackNavigation()
@@ -633,19 +634,21 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     @Suppress("DEPRECATION")
     private fun setupWebView() {
+        WebView.setWebContentsDebuggingEnabled(false)
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             cacheMode = WebSettings.LOAD_DEFAULT // V13: HTTP 디스크 캐시/서버 유효기간 유지, 강제 캐시/영상 별도 저장 없음
             allowFileAccess = false
             allowContentAccess = false
+            setGeolocationEnabled(false)
             allowFileAccessFromFileURLs = false
             allowUniversalAccessFromFileURLs = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) safeBrowsingEnabled = true
             mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportZoom(true)
@@ -661,7 +664,15 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val url = request?.url?.toString()?.lowercase() ?: return null
+                val req = request ?: return null
+                // Do not allow a main-frame POST or initial navigation to bypass the URL policy.
+                // The platform also blocks cleartext, including redirects and media requests.
+                if ((req.isForMainFrame && firstPartyUrl(req.url.toString()) == null) ||
+                    req.url.scheme.equals("http", ignoreCase = true)) {
+                    return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
+                        mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0)))
+                }
+                val url = req.url.toString().lowercase()
                 if (adKeywords.any { url.contains(it) }) {
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
@@ -669,9 +680,20 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                // 특정 도메인 제한은 적용하지 않습니다. 파일 및 앱 실행 URL만 차단합니다.
-                if (request?.isForMainFrame != true) return false
-                return request.url.scheme?.lowercase() !in setOf("https", "http", "about")
+                val req = request ?: return true
+                if (req.isForMainFrame) {
+                    if (firstPartyUrl(req.url.toString()) != null) return false
+                    showBlockedNavigation()
+                    return true
+                }
+                // Secure embedded player/navigation is permitted; no external-app, file or
+                // HTTP URL may be launched from a subframe. Keep browser-local media URLs.
+                return !allowedFrameNavigation(req.url)
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: android.webkit.SslErrorHandler?,
+                error: android.net.http.SslError?) {
+                handler?.cancel() // Never proceed through an invalid TLS certificate.
             }
 
             override fun onSafeBrowsingHit(view: WebView, request: WebResourceRequest,
@@ -683,6 +705,8 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                // shouldOverrideUrlLoading is not called for every redirect/navigation.
+                if (!guardMainFrame(view, url)) return
                 val expected=historyReturnTarget
                 if(expected!=null){
                     historyReturnHandler.removeCallbacksAndMessages(null)
@@ -736,6 +760,8 @@ class MainActivity : AppCompatActivity() {
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
                 if (view?.url == url && !isDestroyed) {
+                    if (!guardMainFrame(view, url)) return
+                    blockedNavigationRecovery = false
                     prepareCachedListReturn(url)
                     if (playbackPageStartedAt > 0L) logTvPerf("video page visible: " + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
                     if (backNavigationStartedAt > 0L && !backPageVisible && samePage(backMetricDestination,url)) {
@@ -758,6 +784,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (view?.url != url || isDestroyed) return
+                if (!guardMainFrame(view, url)) return
                 prepareCachedListReturn(url)
                 commitRoute(url)
                 updateScreenAwake(url)
@@ -850,11 +877,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isVodPlayUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        val uri = Uri.parse(url)
-        val path = uri.path.orEmpty()
-        return uri.scheme == "https" && uri.host == "meetgo20.top" &&
-            path.contains("/vod/play/")
+        val uri = firstPartyUrl(url) ?: return false
+        return uri.path.orEmpty().contains("/vod/play/")
     }
 
     // 영상 재생 페이지에서만 화면을 켜 두고, 목록/백그라운드에서는 기존 절전 정책을 유지합니다.
@@ -870,7 +894,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun installPageUi(url: String?) {
         if (injectedGeneration == pageGeneration) return
-        if (Uri.parse(url.orEmpty()).host != "meetgo20.top") return
+        if (firstPartyUrl(url) == null) return
         injectedGeneration = pageGeneration
         // Old WebViews without document-start still receive the common style and history hooks.
         webView.evaluateJavascript(commonEarlyStyleScript(), null)
@@ -886,7 +910,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshPageUi() {
-        if(webView.url.isNullOrBlank()||Uri.parse(webView.url.orEmpty()).host!="meetgo20.top")return
+        if(firstPartyUrl(webView.url)==null)return
         if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
         webView.evaluateJavascript("""
             (function() {
@@ -1143,9 +1167,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun watchUrl(raw: String, kind: String): String? {
         if (raw.length !in 1..2048) return null
-        val u = Uri.parse(raw)
-        if (u.scheme != "https" || u.host != "meetgo20.top" || u.userInfo != null ||
-            (u.port != -1 && u.port != 443)) return null
+        val u = firstPartyUrl(raw) ?: return null
         val path = u.path.orEmpty()
         if (!path.startsWith("/index.php/vod/" + kind + "/") &&
             !path.startsWith("/vod/" + kind + "/")) return null
@@ -4045,8 +4067,59 @@ class MainActivity : AppCompatActivity() {
 
     private fun firstPartyUrl(url:String?):Uri? {
         if(url.isNullOrBlank()||url.length>4096)return null
-        val u=Uri.parse(url)
-        return if(u.scheme=="https"&&u.host=="meetgo20.top"&&u.userInfo==null&&(u.port==-1||u.port==443))u else null
+        return try {
+            val parsed=java.net.URI(url)
+            // Match the full authority (not a substring or a decoded host); reject
+            // user-info, ambiguous hosts, non-standard ports and malformed URLs.
+            if(parsed.scheme.equals("https",ignoreCase=true) &&
+                (parsed.rawAuthority.equals("meetgo20.top",ignoreCase=true) ||
+                 parsed.rawAuthority.equals("meetgo20.top:443",ignoreCase=true)) &&
+                parsed.host.equals("meetgo20.top",ignoreCase=true) && parsed.rawUserInfo==null)
+                Uri.parse(url) else null
+        } catch(_:java.net.URISyntaxException){null}
+    }
+
+    private fun allowedFrameNavigation(u:Uri):Boolean {
+        return when(u.scheme?.lowercase(java.util.Locale.ROOT)){
+            "https" -> !u.host.isNullOrBlank() && u.userInfo==null && (u.port==-1||u.port==443)
+            "about" -> u.toString() in setOf("about:blank","about:srcdoc")
+            "blob","data" -> true // browser-local player documents; no external app launch
+            else -> false
+        }
+    }
+
+    private fun showBlockedNavigation(){
+        if(!isDestroyed&&!appStopped)
+            android.widget.Toast.makeText(this,"안전을 위해 외부 페이지 이동을 차단했습니다.",android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun guardMainFrame(view:WebView?,url:String?):Boolean {
+        if(firstPartyUrl(url)!=null)return true
+        // Only main-frame callbacks reach here. Never inject MTV scripts into a
+        // redirected foreign page. One recovery per blocked redirect chain.
+        view?.stopLoading()
+        if(isDestroyed||appStopped)return false
+        showBlockedNavigation()
+        // Do not auto-retry browser error or Safe Browsing warning pages.
+        val scheme=url?.let{Uri.parse(it).scheme?.lowercase(java.util.Locale.ROOT)}
+        if(!blockedNavigationRecovery && scheme in setOf("https","http")){
+            blockedNavigationRecovery=true
+            val browser=view ?: return false
+            browser.post {
+                if(!isDestroyed&&!appStopped && firstPartyUrl(browser.url)==null){
+                    pendingMenuUrl=null
+                    historyReturnHandler.removeCallbacksAndMessages(null)
+                    historyReturnTarget=null
+                    returnListUrl=null
+                    returnNavigationAt=0L
+                    holdMenuFocus=false
+                    firstPosterDestination=null
+                    updateScreenAwake(null)
+                    browser.loadUrl(targetUrl)
+                }
+            }
+        }
+        return false
     }
     private fun samePage(a:String?,b:String?):Boolean {
         val x=firstPartyUrl(a)?:return false

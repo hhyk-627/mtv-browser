@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Only this project's published GitHub Release is an update source.
  */
 internal class MtvUpdater(private val activity: AppCompatActivity, private val tv: Boolean) {
-    data class Release(val tag:String, val version:String, val code:Long, val asset:String, val size:Long, val sha256:String)
+    data class Release(val tag:String, val version:String, val code:Long, val asset:String, val size:Long, val sha256:String, val signerSha256:String)
     data class Check(val message:String, val release:Release?=null)
 
     private val repo="hhyk-627/mtv-browser"
@@ -38,6 +38,26 @@ internal class MtvUpdater(private val activity: AppCompatActivity, private val t
     private val tagPattern=Regex("^v[0-9]{1,4}[.][0-9]{1,4}[.][0-9]{1,6}$")
     private val shaPattern=Regex("^[0-9a-f]{64}$")
     private val directory get()=File(activity.cacheDir,"mtv-updates")
+    private val updateFilePattern=Regex("^mtv-v([0-9]+)-[^/]+[.]apk$")
+    private val oldFileAge=24L*60*60*1000
+
+    // Remove only completed/obsolete versioned downloads or stale temporary files.
+    // Never delete an APK for a newer version while Android's installer may be reading it.
+    private fun cleanupOldDownloads() {
+        val installedCode=versionCode(activity.packageManager.getPackageInfo(activity.packageName,0))
+        val now=System.currentTimeMillis()
+        directory.listFiles()?.filter { file ->
+            if(!file.isFile || !file.name.startsWith("mtv-") || !file.name.endsWith(".apk")) false
+            else {
+                val code=updateFilePattern.matchEntire(file.name)?.groupValues?.get(1)?.toLongOrNull()
+                (code!=null&&code<=installedCode)||now-file.lastModified()>oldFileAge
+            }
+        }?.forEach{it.delete()}
+    }
+
+    fun cleanupAfterInstall() {
+        if(!closed)worker.execute{try{cleanupOldDownloads()}catch(_:Exception){/* retry on next check */}}
+    }
 
     private fun alive(token:Long)=!closed && generation.get()==token
     private fun uiAlive(token:Long)=alive(token)&&!activity.isFinishing&&!activity.isDestroyed
@@ -131,19 +151,25 @@ internal class MtvUpdater(private val activity: AppCompatActivity, private val t
         val code=metadata.optLong("versionCode",-1)
         val size=metadata.optLong("size",-1)
         val sha=metadata.optString("sha256")
+        val signer=metadata.optString("signerSha256")
         if(metadata.optString("versionName")!=version||metadata.optString("package")!=activity.packageName||
-            metadata.optString("apk")!=asset||code !in 1L..2100000000L||size !in 1L..maxApkBytes||!shaPattern.matches(sha))
+            metadata.optString("apk")!=asset||code !in 1L..2100000000L||size !in 1L..maxApkBytes||!shaPattern.matches(sha)||!shaPattern.matches(signer))
             throw IOException("invalid update metadata")
-        val installed=activity.packageManager.getPackageInfo(activity.packageName,0)
+        val installed=activity.packageManager.getPackageInfo(activity.packageName,signatureFlags())
         if(code<=versionCode(installed))return Check("최신 버전  $version · 현재 최신 상태")
-        return Check("최신 버전  $version · 업데이트 가능",Release(tag,version,code,asset,size,sha))
+        if(fingerprints(installed)!=setOf(signer))
+            return Check("최신 버전  $version · 설치된 앱과 배포 서명이 다릅니다.")
+        return Check("최신 버전  $version · 업데이트 가능",Release(tag,version,code,asset,size,sha,signer))
     }
 
     fun check(callback:(Check)->Unit) {
         if(closed)return
         val token=generation.incrementAndGet()
         worker.execute{
-            val result=try{checkRelease(token)}catch(_:Exception){Check("최신 버전  확인 실패 · 인터넷 연결을 확인하세요.")}
+            val result=try{
+                try{cleanupOldDownloads()}catch(_:Exception){/* cleanup is best effort */}
+                checkRelease(token)
+            }catch(_:Exception){Check("최신 버전  확인 실패 · 인터넷 연결을 확인하세요.")}
             activity.runOnUiThread{if(uiAlive(token))callback(result)}
         }
     }
@@ -183,7 +209,7 @@ internal class MtvUpdater(private val activity: AppCompatActivity, private val t
             throw IOException("APK 패키지 또는 버전 정보가 일치하지 않습니다.")
         val old=fingerprints(installed)
         val next=fingerprints(candidate)
-        if(old.isEmpty()||next!=old)
+        if(old!=setOf(release.signerSha256)||next!=old)
             throw SignatureMismatch()
     }
 
@@ -209,9 +235,9 @@ internal class MtvUpdater(private val activity: AppCompatActivity, private val t
                 requireActive(token)
                 val dir=directory
                 if(!dir.exists()&&!dir.mkdirs())throw IOException("저장 공간 준비 실패")
-                // Do not delete a just-delivered APK while Android's installer is reading it.
-                dir.listFiles()?.filter{it.isFile&&System.currentTimeMillis()-it.lastModified()>24L*60*60*1000}?.forEach{it.delete()}
-                val file=File.createTempFile("mtv-",".apk",dir)
+                // The serial worker never deletes its active download.
+                try{cleanupOldDownloads()}catch(_:Exception){/* cleanup is best effort */}
+                val file=File.createTempFile("mtv-v"+release.code+"-",".apk",dir)
                 tmp=file
                 val digest=MessageDigest.getInstance("SHA-256")
                 val conn=connect(assetUrl(release.tag,release.asset),token)
