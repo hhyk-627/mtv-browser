@@ -62,13 +62,15 @@ class MainActivity : AppCompatActivity() {
     private var watchHistoryDialog: AlertDialog? = null
     private var recordedWatchGeneration = -1L
     private var backNavigationStartedAt = 0L
+    private var backPageVisible = false
+    private var backMetricDestination: String? = null
     private var tvSearchDialog: AlertDialog? = null
     private var pageGeneration = 0L
     private var playbackPageStartedAt = 0L
     private var lastMenuKeyAt = 0L
 
     private fun logTvPerf(message: String) {
-        if (isTvMode && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+        if (isTvMode) { // Local timing-only logs; also useful in the signed release.
             android.util.Log.d("MTVPerf", message)
         }
     }
@@ -105,6 +107,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingMenuUrl: String? = null
     private var pendingMenuTime = 0L
     private var holdMenuFocus = false
+    private var firstPosterDestination: String? = null
+    private val updater by lazy { MtvUpdater(this, isTvMode) }
     private var browseUrl: String? = null
     private var browseCategory = "홈"
     private var browseHistoryIndex = -1
@@ -262,23 +266,38 @@ class MainActivity : AppCompatActivity() {
         holdMenuFocus=isTvMode
         activeCategory=name
         updateChrome(dest)
-        if(isTvMode)menuButtons[name]?.requestFocus()
+        if(isTvMode){
+            menuButtons[name]?.requestFocus()
+            firstPosterDestination=dest
+        }
         val now=android.os.SystemClock.elapsedRealtime()
         if(pendingMenuUrl==dest&&now-pendingMenuTime<2000L)return
         if(webView.url==dest||(name=="홈"&&isHomeUrl(webView.url))){
-            webView.evaluateJavascript("window.scrollTo(0,0); if(document.scrollingElement)document.scrollingElement.scrollTop=0;",null);return
+            webView.evaluateJavascript("window.scrollTo(0,0); if(document.scrollingElement)document.scrollingElement.scrollTop=0;",null)
+            completeMenuPosterFocus(webView.url)
+            return
         }
         historyReturnHandler.removeCallbacksAndMessages(null);historyReturnTarget=null;returnListUrl=null;returnNavigationAt=0L;restoringListGeneration=-1L
+        backNavigationStartedAt=0L;backMetricDestination=null
         pendingMenuUrl=dest;pendingMenuTime=now;menuStartedAt=now
         if(isVodPlayUrl(webView.url))webView.evaluateJavascript("window.__mtvLeavePlayer ? window.__mtvLeavePlayer() : (window.__mtvPauseMedia && window.__mtvPauseMedia());",null)
         webView.loadUrl(dest)
     }
+    private fun completeMenuPosterFocus(url:String?) {
+        if(!isTvMode||!nativeShell||isDestroyed||appStopped||!samePage(firstPosterDestination,url))return
+        firstPosterDestination=null
+        holdMenuFocus=false
+        webView.requestFocus()
+        webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=false; window.__mtvFirstPosterPending=true; window.__mtvFocusFirstPoster && window.__mtvFocusFirstPoster();",null)
+    }
     private fun nativeMenuFocus() {
         if(!nativeShell||!isTvMode||isImmersionMode||customView!=null)return
+        firstPosterDestination=null
         holdMenuFocus=true
         menuButtons[activeCategory]?.requestFocus() ?: menuButtons["홈"]?.requestFocus()
     }
     private fun nativeContentFocus() {
+        firstPosterDestination=null
         holdMenuFocus=false
         webView.requestFocus()
         webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=false; window.__mtvFocusContentFromMenu && window.__mtvFocusContentFromMenu();",null)
@@ -289,8 +308,9 @@ class MainActivity : AppCompatActivity() {
         b.setOnFocusChangeListener { _, has ->
             paintMenu(b,activeCategory==label)
             if(has&&isTvMode){
+                firstPosterDestination=null
                 holdMenuFocus=true
-                webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=true;",null)
+                webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=true; window.__mtvFirstPosterPending=false;",null)
             }
         }
         b.setOnKeyListener { _, code, event ->
@@ -439,28 +459,27 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.26"}catch(_:Exception){"1.0.26"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.27"}catch(_:Exception){"1.0.27"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
+        var selectedUpdate:MtvUpdater.Release?=null
+        val install=actionLabel("앱 업데이트"){selectedUpdate?.let{updater.confirmDownload(it)}}
+        install.visibility=View.GONE
         val checkVersion=actionLabel("최신 버전 확인"){
             latest.text="최신 버전  확인 중…"
-            Thread{
-                var result="확인 실패 (네트워크 또는 비공개 저장소)"
-                var conn:java.net.HttpURLConnection?=null
-                try{
-                    val c=java.net.URL("https://api.github.com/repos/hhyk-627/mtv-browser/releases/latest").openConnection() as java.net.HttpURLConnection
-                    conn=c;c.connectTimeout=5000;c.readTimeout=5000;c.instanceFollowRedirects=false
-                    c.setRequestProperty("Accept","application/vnd.github+json")
-                    result=when(c.responseCode){
-                        200 -> JSONObject(c.inputStream.bufferedReader().use{it.readText()}).optString("tag_name").take(80).ifBlank{"배포 버전 정보 없음"}
-                        404 -> "공개 정식 릴리스 없음"
-                        else -> "확인 실패 (HTTP "+c.responseCode+")"
-                    }
-                }catch(_:Exception){}finally{conn?.disconnect()}
-                runOnUiThread{if(!isDestroyed&&settingsDialog?.isShowing==true)latest.text="최신 버전  "+result}
-            }.start()
+            install.visibility=View.GONE
+            selectedUpdate=null
+            val sourceDialog=settingsDialog
+            updater.check { result ->
+                if(!isDestroyed&&settingsDialog===sourceDialog&&sourceDialog?.isShowing==true){
+                    latest.text=result.message
+                    selectedUpdate=result.release
+                    install.visibility=if(result.release!=null)View.VISIBLE else View.GONE
+                }
+            }
         }
         body.addView(checkVersion)
+        body.addView(install)
         if(isTablet||isTvMode){
             line("기기 날짜/시간 자동 사용")
             listOf("show_time" to "시간 표시","show_date" to "날짜 표시").forEach{(key,label)->
@@ -489,7 +508,7 @@ class MainActivity : AppCompatActivity() {
                 .setNegativeButton("취소",null).setPositiveButton("정리"){_,_->webView.clearCache(true);android.widget.Toast.makeText(this,"캐시 정리 완료",android.widget.Toast.LENGTH_SHORT).show()}.create()
             d.setOnShowListener{d.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()};d.show()
         })
-        line("앱 내 설치 업데이트는 정식 배포 준비 후 지원합니다.")
+        line("업데이트는 공식 MTV 배포 APK만 설치합니다.")
         val scroll=android.widget.ScrollView(this).apply{addView(body)}
         val dialog=AlertDialog.Builder(this).setTitle("설정").setView(scroll).setPositiveButton("닫기",null).create()
         settingsDialog=dialog
@@ -675,6 +694,8 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
                 }
+                if(backNavigationStartedAt>0L&&samePage(backMetricDestination,url))
+                    logTvPerf("back page start: "+(android.os.SystemClock.elapsedRealtime()-backNavigationStartedAt)+"ms")
                 updateScreenAwake(url)
                 if (isTvMode) tvSpeedMenuOpen = false
                 pageGeneration++
@@ -717,13 +738,14 @@ class MainActivity : AppCompatActivity() {
                 if (view?.url == url && !isDestroyed) {
                     prepareCachedListReturn(url)
                     if (playbackPageStartedAt > 0L) logTvPerf("video page visible: " + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
-                    if (backNavigationStartedAt > 0L) {
+                    if (backNavigationStartedAt > 0L && !backPageVisible && samePage(backMetricDestination,url)) {
                         logTvPerf("back page visible: " + (android.os.SystemClock.elapsedRealtime() - backNavigationStartedAt) + "ms")
-                        backNavigationStartedAt = 0L
+                        backPageVisible=true
                     }
                     commitRoute(url)
                     if(menuStartedAt>0L){logTvPerf("menu page visible: "+(android.os.SystemClock.elapsedRealtime()-menuStartedAt)+"ms");menuStartedAt=0L}
                     updateScreenAwake(url)
+                    completeMenuPosterFocus(url)
                     installPageUi(url)
                 }
             }
@@ -739,12 +761,18 @@ class MainActivity : AppCompatActivity() {
                 prepareCachedListReturn(url)
                 commitRoute(url)
                 updateScreenAwake(url)
+                completeMenuPosterFocus(url)
                 installPageUi(url)
+                if (backNavigationStartedAt>0L&&samePage(backMetricDestination,url)){
+                    logTvPerf("back page finished: "+(android.os.SystemClock.elapsedRealtime()-backNavigationStartedAt)+"ms")
+                    backNavigationStartedAt=0L;backMetricDestination=null
+                    sampleTvMemory("list-finished")
+                }
                 if(nativeShell){pendingMenuUrl=null;updateChrome(url)}
                 if(restoringListGeneration==pageGeneration&&!isTvMode)webView.evaluateJavascript("window.__mtvRestoreListScroll && window.__mtvRestoreListScroll();",null)
                 if(isTvMode){
                     if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
-                    webView.evaluateJavascript("window.__mtvTunePosters && window.__mtvTunePosters();",null)
+                    webView.evaluateJavascript("if(window.__mtvFirstPosterPending && window.__mtvRefreshTv)window.__mtvRefreshTv(); window.__mtvTunePosters && window.__mtvTunePosters();",null)
                 }else refreshPageUi()
                 // 로딩 도중 뒤늦게 추가되는 메뉴/회차만 한 번 확인합니다.
                 val generation = pageGeneration
@@ -990,7 +1018,7 @@ class MainActivity : AppCompatActivity() {
                     return@addWebMessageListener
                 }
                 if (!isVodPlayUrl(webView.url)) return@addWebMessageListener
-                if (isTvMode && metric.matches(Regex("tv-player-(ready|play-request|playing|loadedmetadata|loadeddata|canplay|waiting|stalled):[0-9]{1,6}"))) {
+                if (isTvMode && metric.matches(Regex("tv-player-(ready|play-request|playing|loadedmetadata|loadeddata|canplay|waiting|stalled|leave):[0-9]{1,6}"))) {
                     if (playbackPageStartedAt > 0L) logTvPerf(metric + ", page elapsed=" + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
                     return@addWebMessageListener
                 }
@@ -1530,7 +1558,7 @@ class MainActivity : AppCompatActivity() {
                     if(mtvTvBridge)notifyNative('tv-player-ready:0');
                 }
                 if(mtvTvBridge&&event.data.mtv==='tv-perf'&&event.data.value&&
-                    ['play-request','playing','loadedmetadata','loadeddata','canplay','waiting','stalled'].indexOf(event.data.value.stage)!==-1){
+                    ['play-request','playing','loadedmetadata','loadeddata','canplay','waiting','stalled','leave'].indexOf(event.data.value.stage)!==-1){
                     var elapsed=Number(event.data.value.elapsed);
                     if(Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=999999)
                         notifyNative('tv-player-'+event.data.value.stage+':'+Math.floor(elapsed));
@@ -1819,7 +1847,7 @@ class MainActivity : AppCompatActivity() {
             // is not intercepted; the player does not receive surface swipe-to-seek events.
             if(!mtvTv){
                 var gesture=null, pointerId=null, suppressTapUntil=0, suppressTarget=null;
-                var shownPlayer=null, controlsTimer=null;
+                var shownPlayer=null, controlsTimer=null, activeControl=null;
                 var controls='.art-bottom,.art-controls,.art-control,[class*=art-control-]:not(.art-video-player),.art-progress,.art-settings,.art-setting,.art-contextmenus,.art-volume,.art-lock,button,a,input,select,[role="slider"],[role="button"]';
                 function inlineMode(){
                     return !mtvOuter&&!document.fullscreenElement&&!document.webkitFullscreenElement;
@@ -1827,6 +1855,7 @@ class MainActivity : AppCompatActivity() {
                 function playerOf(t){return t&&t.closest?t.closest('.art-video-player'):null;}
                 function barVisible(player){
                     if(!player||!player.classList||!player.querySelector)return false;
+                    if(player.classList.contains('mtv-controls-hidden'))return false;
                     if(player.classList.contains('mtv-controls-visible'))return true;
                     var bar=player.querySelector('.art-bottom');
                     if(!bar)return false;
@@ -1837,26 +1866,38 @@ class MainActivity : AppCompatActivity() {
                 }
                 function clearControls(){
                     if(controlsTimer!==null){clearTimeout(controlsTimer);controlsTimer=null;}
-                    if(shownPlayer&&shownPlayer.classList)shownPlayer.classList.remove('mtv-controls-visible');
-                    shownPlayer=null;
+                    if(shownPlayer&&shownPlayer.classList){
+                        shownPlayer.classList.remove('mtv-controls-visible');
+                        shownPlayer.classList.remove('mtv-controls-hidden');
+                    }
+                    shownPlayer=null;activeControl=null;
                 }
-                function revealControls(player,v){
-                    if(!player||!player.classList||!player.querySelector('.art-bottom'))return false;
+                function armControls(player,v,reveal){
+                    if(!player||!player.classList||!v||!player.querySelector('.art-bottom'))return false;
                     if(shownPlayer!==player){clearControls();shownPlayer=player;}
-                    player.classList.add('mtv-controls-visible');
+                    if(reveal){
+                        player.classList.remove('mtv-controls-hidden');
+                        player.classList.add('mtv-controls-visible');
+                    }
                     if(controlsTimer!==null)clearTimeout(controlsTimer);
+                    controlsTimer=null;
+                    if(v.paused)return true;
                     function hideWhenIdle(){
                         controlsTimer=null;
-                        if(shownPlayer!==player||!v||v.paused)return;
-                        // Don't hide an open settings panel; check again after it closes.
-                        if(player.classList.contains('art-setting-show')||player.classList.contains('art-settings-show')){
-                            controlsTimer=setTimeout(hideWhenIdle,1000);return;
+                        if(shownPlayer!==player||v.paused)return;
+                        if(activeControl===player||v.seeking||
+                            player.classList.contains('art-setting-show')||player.classList.contains('art-settings-show')||
+                            player.classList.contains('art-selector-show')){
+                            controlsTimer=setTimeout(hideWhenIdle,500);return;
                         }
-                        player.classList.remove('mtv-controls-visible');shownPlayer=null;
+                        // Real hidden state wins over the site's hover/control-show classes.
+                        player.classList.remove('mtv-controls-visible');
+                        player.classList.add('mtv-controls-hidden');
                     }
                     controlsTimer=setTimeout(hideWhenIdle,3000);
                     return true;
                 }
+                function revealControls(player,v){return armControls(player,v,true);}
                 function surface(t){
                     var player=playerOf(t);
                     if(!player||!t.closest)return false;
@@ -1883,7 +1924,15 @@ class MainActivity : AppCompatActivity() {
                 function coordinate(t,key){return Number.isFinite(t['screen'+key])?t['screen'+key]:t['client'+key];}
                 window.addEventListener('touchstart',function(e){
                     if(gesture){gesture.mode='cancel';swallow(e);return;}
-                    if(!surface(e.target)){suppressTapUntil=0;suppressTarget=null;return;}
+                    if(!surface(e.target)){
+                        suppressTapUntil=0;suppressTarget=null;
+                        var p=playerOf(e.target);
+                        if(p&&barVisible(p)){
+                            revealControls(p,p.querySelector('video')||selectVideo());
+                            activeControl=p;
+                        }
+                        return;
+                    }
                     if(e.touches.length!==1)return;
                     var t=e.touches[0],x=coordinate(t,'X'),y=coordinate(t,'Y'),player=playerOf(e.target);
                     gesture={id:t.identifier,x:x,y:y,lastY:y,mode:'pending',at:Date.now(),
@@ -1908,7 +1957,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 },{capture:true,passive:false});
                 function touchEnd(e){
-                    if(!gesture)return;
+                    if(!gesture){
+                        if(activeControl){
+                            var p=activeControl;activeControl=null;
+                            revealControls(p,p.querySelector('video')||selectVideo());
+                        }
+                        return;
+                    }
                     var g=gesture;gesture=null;swallow(e);
                     suppressTapUntil=Date.now()+450;suppressTarget=g.target;
                     var t=e.changedTouches&&Array.from(e.changedTouches).find(function(t){return t.identifier===g.id;});
@@ -1932,18 +1987,27 @@ class MainActivity : AppCompatActivity() {
                 window.addEventListener('click',function(e){
                     if(Date.now()<suppressTapUntil&&(surface(e.target)||e.target===suppressTarget))swallow(e);
                 },true);
-                // If the actual play button is used, re-arm the custom control timeout.
-                document.addEventListener('playing',function(e){
-                    if(shownPlayer&&e.target&&e.target.tagName==='VIDEO'&&shownPlayer.contains(e.target))revealControls(shownPlayer,e.target);
+                // Native player control interactions and resume restart the same timer.
+                ['play','playing','pause','seeked'].forEach(function(name){
+                    document.addEventListener(name,function(e){
+                        if(!e.target||e.target.tagName!=='VIDEO')return;
+                        var p=playerOf(e.target)||(shownPlayer&&shownPlayer.contains(e.target)?shownPlayer:null);
+                        if(!p)return;
+                        armControls(p,e.target,name==='pause'||barVisible(p));
+                    },true);
+                });
+                document.addEventListener('click',function(e){
+                    var p=playerOf(e.target);
+                    if(p&&!surface(e.target)&&barVisible(p))revealControls(p,p.querySelector('video')||selectVideo());
                 },true);
                 window.addEventListener('pagehide',clearControls);
                 function installTouchStyle(){
                     if(!document.documentElement)return false;
                     if(document.getElementById('mtv-touch-style'))return true;
                     var style=document.createElement('style');style.id='mtv-touch-style';
-                    // Artplayer renders an opacity/translation-controlled bar. A separate class
-                    // does not overwrite the site's own control-show state machine.
-                    style.textContent='.art-video-player.mtv-controls-visible .art-bottom{opacity:1!important;visibility:visible!important}.art-video-player.mtv-controls-visible .art-controls,.art-video-player.mtv-controls-visible .art-progress{transform:translateY(0)!important}';
+                    // Both the visible and hidden states override the site's transient bar state.
+                    // Do not modify the site's control handlers or intercept direct seek touches.
+                    style.textContent='.art-video-player.mtv-controls-visible .art-bottom{opacity:1!important;visibility:visible!important}.art-video-player.mtv-controls-visible .art-controls,.art-video-player.mtv-controls-visible .art-progress{transform:translateY(0)!important}.art-video-player.mtv-controls-hidden .art-bottom{opacity:0!important;visibility:hidden!important;pointer-events:none!important}.art-video-player.mtv-controls-hidden .art-bottom *{pointer-events:none!important}';
                     if(mtvTablet)style.textContent+='html.mtv-tablet-outer,html.mtv-tablet-outer body{background:#000!important;overflow:hidden!important}html.mtv-tablet-outer video{object-fit:contain!important}';
                     (document.head||document.documentElement).appendChild(style);return true;
                 }
@@ -2040,26 +2104,13 @@ class MainActivity : AppCompatActivity() {
                 var old=selectVideo();
                 if(old&&!old.paused)try{old.pause();}catch(e){}
                 tvVideo=null;
-                // Let WebView release decoder/network buffers as the document is discarded;
-                // do not call load() or mutate media src during navigation.
+                tvPerf('leave');
+                // The departing iframe's lifecycle releases its decoder and HLS/MSE
+                // resources. Do not trigger another load() from pagehide on TV: that
+                // resets the pipeline during the critical path and may delay navigation.
             }
-            var mediaReleased=false;
-            window.addEventListener('pagehide',function(e){
-                leavePlayback();
-                if(!mtvTv||e.persisted||mediaReleased)return;
-                mediaReleased=true;
-                // A discarded TV iframe no longer needs HLS/MSE buffers or the decoder.
-                // Don't touch the source while still in a live/bfcached playback document.
-                var old=selectVideo();
-                if(old)try{
-                    if(old.srcObject)old.srcObject=null;
-                    old.removeAttribute('src');
-                    old.querySelectorAll('source[src]').forEach(function(n){n.removeAttribute('src');});
-                    old.load();
-                }catch(ignore){}
-                tvVideo=null;
-            });
-            window.addEventListener('pageshow',function(e){if(e.persisted){playerLeaving=false;mediaReleased=false;}});
+            window.addEventListener('pagehide',function(){leavePlayback();});
+            window.addEventListener('pageshow',function(e){if(e.persisted){playerLeaving=false;}});
             timer = setInterval(function() {
                 // play() Promise가 오래 pending이어도 관찰 종료 시간을 넘기지 않습니다.
                 if (!done && Date.now() - started >= 25000) {
@@ -2429,7 +2480,7 @@ class MainActivity : AppCompatActivity() {
                         if(u.origin!==location.origin || u.protocol!=='https:' || u.hash)return;
                         if(u.pathname===location.pathname && u.search===location.search){
                             if(a.closest('.mtv-tv-nav-main')) {
-                                try {a.focus({preventScroll:true});} catch(error) {a.focus();}
+                                if(window.__mtvFocusFirstPoster)window.__mtvFocusFirstPoster();
                             }
                             e.preventDefault();e.stopImmediatePropagation();
                             pendingMenuHref='';pendingMenuAt=0;
@@ -3619,11 +3670,12 @@ class MainActivity : AppCompatActivity() {
                         return el.dataset.mtvKind==='menu'&&el.getAttribute('href')&&
                             new URL(el.getAttribute('href'),location.href).href===dest.href;
                     });
-                    if(menu&&setFocus(menu)){
+                    if(menu){
                         sessionStorage.removeItem('mtv-tv-menu-intent');
-                        initialRightFromMenu=menu;
-                        scrollTopOfPage();
-                        return menu;
+                        window.__mtvFirstPosterPending=true;
+                        // A fresh menu choice takes precedence over saved scroll/focus.
+                        focusFirstPoster();
+                        return true;
                     }
                 }catch(e){}
                 return null;
@@ -3691,6 +3743,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (active && active.matches('input,textarea,select,[contenteditable="true"]')) return;
                 if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].indexOf(key)<0) return;
+                window.__mtvFirstPosterPending=false;
                 var keyAt=Date.now(), logIdle=lastDirectionAt>0&&keyAt-lastDirectionAt>=60000;
                 lastDirectionAt=keyAt;
                 navigationRects=new Map();
@@ -3842,7 +3895,7 @@ class MainActivity : AppCompatActivity() {
                 scheduled=false;raf=0;
             });
             window.addEventListener('pageshow',function(e){
-                if(e.persisted){isBackNavigation=true;initialFocus=false;updateClock();refresh();}
+                if(e.persisted){isBackNavigation=true;initialFocus=false;window.__mtvFirstPosterPending=false;updateClock();refresh();}
             });
             function refresh() {
                 if(raf)clearTimeout(raf);
@@ -3861,7 +3914,8 @@ class MainActivity : AppCompatActivity() {
                     setupEpisodes();
                     setupFocusTargets();
                     visibleTargets=null;
-                    if (remote && !window.__mtvNativeMenuHoldingFocus && !initialFocus) initialFocus=restoreFocus(true);
+                    if(remote&&!window.__mtvNativeMenuHoldingFocus&&window.__mtvFirstPosterPending)focusFirstPoster();
+                    else if (remote && !window.__mtvNativeMenuHoldingFocus && !initialFocus) initialFocus=restoreFocus(true);
                 } finally {
                     if(remote&&window.MtvMenu&&Date.now()-refreshAt>=100)window.MtvMenu.postMessage("tv-layout-ms:"+Math.min(999999,Date.now()-refreshAt));
                     // DOM 직접 추가 및 실제 목록/헤더 변경만 감시하고 반복적인 player UI 갱신은 제외합니다.
@@ -3893,7 +3947,22 @@ class MainActivity : AppCompatActivity() {
                 });
                 if (relevant && !scheduled) {visibleTargets=null;scheduled=true;raf=setTimeout(refresh,220);}
             });
+            function focusFirstPoster(){
+                if(!remote||playPage||detailPage||searchPage||window.__mtvNativeMenuHoldingFocus)return false;
+                var next=candidates().find(function(el){return el.dataset.mtvKind==='poster';});
+                if(!next)return false;
+                scrollTopOfPage();
+                if(!setFocus(next))return false;
+                initialFocus=true;isBackNavigation=false;window.__mtvFirstPosterPending=false;
+                return true;
+            }
+            window.__mtvFocusFirstPoster=function(){
+                window.__mtvFirstPosterPending=true;
+                visibleTargets=null;
+                if(!focusFirstPoster())refresh();
+            };
             window.__mtvFocusContentFromMenu=function(){
+                window.__mtvFirstPosterPending=false;
                 window.__mtvNativeMenuHoldingFocus=false;
                 visibleTargets=null;
                 var all=candidates();
@@ -3907,6 +3976,7 @@ class MainActivity : AppCompatActivity() {
             window.__mtvRefreshTv=refresh;
             window.__mtvRestoreTvFocus=function(){
                 if(!remote||window.__mtvNativeMenuHoldingFocus)return;
+                if(window.__mtvFirstPosterPending){window.__mtvFocusFirstPoster();return;}
                 visibleTargets=null;
                 if(initialFocus&&restoreFocus(false))return;
                 if(!initialFocus&&restoreFocus(true)){initialFocus=true;return;}
@@ -4054,12 +4124,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
         lastBackNavigationAt=now
+        firstPosterDestination=null
         backNavigationStartedAt=if(isTvMode)now else 0L
+        backPageVisible=false
         val fromPlayback=isVodPlayUrl(current)
         val fromDetail=watchUrl(current.orEmpty(),"detail")!=null
         val fromWork=fromPlayback||fromDetail
         val previous=browseUrl?.takeIf{isListUrl(it)}
         val dest=if(fromWork)previous?:menuLinks[activeCategory]?.takeIf{isListUrl(it)}?:targetUrl else targetUrl
+        backMetricDestination=if(isTvMode)dest else null
+        if(isTvMode){
+            logTvPerf("back accepted; playback="+fromPlayback+"; page age="+(if(playbackPageStartedAt>0L)now-playbackPageStartedAt else 0L)+"ms")
+            if(fromPlayback)sampleTvMemory("before-back")
+        }
         if(fromPlayback){
             // Stop current playback and navigate main frame in the same Back operation.
             webView.evaluateJavascript("window.__mtvLeavePlayer ? window.__mtvLeavePlayer() : (window.__mtvPauseMedia && window.__mtvPauseMedia());",null)
@@ -4080,6 +4157,7 @@ class MainActivity : AppCompatActivity() {
             logTvPerf("back verified list history offset="+offset)
             try{
                 webView.goBackOrForward(offset)
+                logTvPerf("back history dispatched: "+(android.os.SystemClock.elapsedRealtime()-now)+"ms")
                 // Do not race a legitimate slow load: fallback only if no main-frame
                 // start/commit/finish acknowledged the requested history restoration.
                 historyReturnHandler.postDelayed({
@@ -4103,6 +4181,22 @@ class MainActivity : AppCompatActivity() {
         val post=searchPostData
         if(fromWork&&post!=null&&isSearchUrl(dest)&&samePage(searchPostUrl,dest))webView.postUrl(dest,post)
         else webView.loadUrl(dest)
+        if(isTvMode)logTvPerf("back load dispatched: "+(android.os.SystemClock.elapsedRealtime()-now)+"ms")
+    }
+
+    private fun sampleTvMemory(stage:String) {
+        if(!isTvMode)return
+        // Sample away from the UI thread; host JVM and system available RAM only (not renderer PSS).
+        Thread {
+            try {
+                val am=getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                val m=android.app.ActivityManager.MemoryInfo()
+                am.getMemoryInfo(m)
+                val rt=Runtime.getRuntime()
+                logTvPerf("memory "+stage+": systemAvailableMiB="+(m.availMem/1048576L)+
+                    ", lowMemory="+m.lowMemory+", appHeapMiB="+((rt.totalMemory()-rt.freeMemory())/1048576L))
+            }catch(_:Exception){}
+        }.start()
     }
 
     private fun listScrollScript():String = """
@@ -4151,6 +4245,8 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         if (isTvMode && tvSpeedMenuOpen && tvFullscreenActive()) sendTvPlaybackKey("back")
         appStopped = true
+        firstPosterDestination=null
+        updater.onStop()
         historyReturnHandler.removeCallbacksAndMessages(null)
         if(historyReturnTarget!=null){historyReturnTarget=null;returnListUrl=null;returnNavigationAt=0L}
         chromeHandler.removeCallbacksAndMessages(null)
@@ -4184,6 +4280,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
+        updater.close()
         historyReturnHandler.removeCallbacksAndMessages(null)
         chromeHandler.removeCallbacksAndMessages(null)
         settingsDialog?.dismiss()
