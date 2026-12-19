@@ -39,3 +39,26 @@ signing certificate can preserve local data. Initial and subsequent installs
 still require Android's confirmation; an Android device's installer limitations
 may prevent sideloaded updates. Installation and data preservation must be
 validated on physical devices.
+
+## V1.0.28 security changes
+
+Main-frame WebView navigation is limited to the exact HTTPS site authority.
+Cleartext HTTP and mixed content are blocked; valid HTTPS media/poster resources
+remain supported, and TLS errors are never accepted. Browser-local media URLs
+remain supported in embedded frames. Safe Browsing, local-file restrictions
+and denied camera/microphone/location requests are retained. These controls
+reduce risk; they do not make third-party web content inherently trustworthy.
+
+The updater checks the published signer fingerprint against the installed
+certificate before offering a newer release, then checks the APK again after
+hash verification. Completed versioned APK downloads are cleaned when the
+installed version advances; legacy/unversioned files expire after 24 hours.
+The CI release check rejects debuggable APKs, unexpected permissions, signer
+changes and version downgrades. Play Protect and Android installer confirmations
+remain enabled; this change does not suppress or bypass their decisions.
+
+Validate 1.0.27 → 1.0.28 in place on a physical device, including Android's
+installer outcome, watch-history/settings persistence, search, posters, episode
+playback and fullscreen/remote controls. If secure navigation blocks an
+essential HTTP-only resource, investigate the source and use a secure endpoint
+rather than weakening the whole WebView policy.
