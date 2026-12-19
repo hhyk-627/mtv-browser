@@ -86,6 +86,345 @@ class MainActivity : AppCompatActivity() {
         "t.me/dodotv_url", "t.me/akak988", "smartnote.blog/pp3"
     )
 
+    // Native chrome stays attached while the single content WebView navigates.
+    private lateinit var chrome: android.widget.LinearLayout
+    private lateinit var menuPanel: android.widget.LinearLayout
+    private lateinit var navButtons: android.widget.LinearLayout
+    private lateinit var utilityRow: android.widget.LinearLayout
+    private lateinit var clockLabel: android.widget.TextView
+    private lateinit var fullButton: android.widget.TextView
+    private val menuButtons = linkedMapOf<String, android.widget.TextView>()
+    private val menuLinks = linkedMapOf<String, String>()
+    private val categories = listOf("드라마", "영화", "예능", "시사교양", "애니")
+    private var nativeShell = false
+    private var sideLayout = false
+    private var isTablet = false
+    private var activeCategory = "홈"
+    private var pendingMenuUrl: String? = null
+    private var pendingMenuTime = 0L
+    private var holdMenuFocus = false
+    private var settingsDialog: AlertDialog? = null
+    private val chromeHandler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("mtv_settings", MODE_PRIVATE) }
+    private val gold = Color.rgb(231,185,98)
+    private val ink = Color.rgb(22,22,24)
+    private val clockTick = object : Runnable {
+        override fun run() {
+            if (isDestroyed || appStopped || !nativeShell) return
+            val now = java.util.Date()
+            val time = if (prefs.getBoolean("show_time",true)) java.text.SimpleDateFormat("HH:mm",java.util.Locale.KOREAN).format(now) else ""
+            val date = if (prefs.getBoolean("show_date",true)) java.text.SimpleDateFormat("M월 d일 (E)",java.util.Locale.KOREAN).format(now) else ""
+            clockLabel.text = listOf(time,date).filter { it.isNotEmpty() }.joinToString("\n")
+            clockLabel.visibility = if (sideLayout && clockLabel.text.isNotEmpty()) View.VISIBLE else View.GONE
+            chromeHandler.postDelayed(this, 60000L - (System.currentTimeMillis() % 60000L))
+        }
+    }
+    private fun dp(n: Int) = (n * resources.displayMetrics.density + 0.5f).toInt()
+    private fun desiredSide(config: Configuration = resources.configuration): Boolean {
+        if (isTvMode) return true
+        if (!isTablet) return false
+        return when(prefs.getString("tablet_layout","auto")) {
+            "side" -> true
+            "top" -> false
+            else -> config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        }
+    }
+    private fun rounded(fill: Int, stroke: Int, width: Int = 1): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply { setColor(fill); cornerRadius=dp(7).toFloat(); setStroke(dp(width),stroke) }
+    private fun paintMenu(b: android.widget.TextView, selected: Boolean = false) {
+        b.background = rounded(if(selected)gold else ink,if(b.hasFocus())Color.WHITE else if(selected)gold else Color.DKGRAY,if(b.hasFocus())3 else 1)
+        b.setTextColor(if(selected)Color.BLACK else Color.WHITE)
+    }
+    private fun actionLabel(label: String, click: () -> Unit): android.widget.TextView =
+        android.widget.TextView(this).apply {
+            id=View.generateViewId(); text=label; textSize=15f
+            gravity=android.view.Gravity.CENTER; minHeight=dp(42)
+            setPadding(dp(9),dp(4),dp(9),dp(4))
+            isClickable=true; isFocusable=true
+            setOnClickListener { click() }
+            setOnFocusChangeListener { _, _ -> paintMenu(this,menuButtons[activeCategory]===this) }
+            paintMenu(this)
+        }
+    private fun validMenuUrl(raw: String): String? {
+        if (raw.length !in 1..2048) return null
+        val u=Uri.parse(raw)
+        if(u.scheme!="https"||u.host!="meetgo20.top"||u.userInfo!=null||(u.port!=-1&&u.port!=443))return null
+        if(!Regex("^/(?:index[.]php/)?vod/(?:show|type)(?:/|$)").containsMatchIn(u.path.orEmpty()))return null
+        return u.buildUpon().fragment(null).build().toString()
+    }
+    private fun publishMenu(payload: String) {
+        if (!nativeShell || payload.length > 16000) return
+        val data=try { JSONObject(payload) } catch (_:Exception) { return }
+        val page=data.optString("page")
+        if (page != webView.url) return
+        val items=data.optJSONArray("items") ?: return
+        val edit=prefs.edit()
+        var detected=""
+        for(i in 0 until minOf(20,items.length())){
+            val item=items.optJSONObject(i)?:continue
+            val name=item.optString("name")
+            if(name !in categories)continue
+            val link=validMenuUrl(item.optString("href"))?:continue
+            menuLinks[name]=link;edit.putString("menu_"+name,link)
+            if(item.optBoolean("active"))detected=name
+        }
+        edit.apply()
+        if(isHomeUrl(page))activeCategory="홈"
+        else if(detected.isNotEmpty())activeCategory=detected
+        updateChrome(page)
+    }
+    private fun navigateMenu(name: String) {
+        val dest=if(name=="홈")targetUrl else menuLinks[name]
+        if(dest==null){
+            webView.evaluateJavascript(nativeMenuScript(),null)
+            android.widget.Toast.makeText(this,"메뉴를 불러오는 중입니다. 잠시 후 다시 선택하세요.",android.widget.Toast.LENGTH_SHORT).show();return
+        }
+        holdMenuFocus=isTvMode
+        activeCategory=name
+        updateChrome(dest)
+        if(isTvMode)menuButtons[name]?.requestFocus()
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(pendingMenuUrl==dest&&now-pendingMenuTime<2000L)return
+        if(webView.url==dest||(name=="홈"&&isHomeUrl(webView.url))){
+            webView.evaluateJavascript("window.scrollTo(0,0); if(document.scrollingElement)document.scrollingElement.scrollTop=0;",null);return
+        }
+        pendingMenuUrl=dest;pendingMenuTime=now
+        if(isVodPlayUrl(webView.url))webView.evaluateJavascript("window.__mtvLeavePlayer && window.__mtvLeavePlayer(); window.__mtvPauseMedia && window.__mtvPauseMedia();",null)
+        webView.loadUrl(dest)
+    }
+    private fun nativeMenuFocus() {
+        if(!nativeShell||!isTvMode||isImmersionMode||customView!=null)return
+        holdMenuFocus=true
+        menuButtons[activeCategory]?.requestFocus() ?: menuButtons["홈"]?.requestFocus()
+    }
+    private fun nativeContentFocus() {
+        holdMenuFocus=false
+        webView.requestFocus()
+        webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=false; window.__mtvFocusContentFromMenu && window.__mtvFocusContentFromMenu();",null)
+    }
+    private fun addMenuButton(label: String, click: ()->Unit): android.widget.TextView {
+        val b=actionLabel(label,click)
+        menuButtons[label]=b
+        b.setOnFocusChangeListener { _, has ->
+            paintMenu(b,activeCategory==label)
+            if(has&&isTvMode){
+                holdMenuFocus=true
+                webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=true;",null)
+            }
+        }
+        b.setOnKeyListener { _, code, event ->
+            if(isTvMode&&code==KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if(event.action==KeyEvent.ACTION_DOWN&&event.repeatCount==0)nativeContentFocus()
+                true
+            } else false
+        }
+        return b
+    }
+    private fun buildNativeChrome() {
+        if(!nativeShell)return
+        categories.forEach { name -> prefs.getString("menu_"+name,null)?.let { validMenuUrl(it) }?.let { menuLinks[name]=it } }
+        chrome=android.widget.LinearLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        menuPanel=android.widget.LinearLayout(this).apply { orientation=android.widget.LinearLayout.VERTICAL;setBackgroundColor(Color.BLACK) }
+        navButtons=android.widget.LinearLayout(this)
+        utilityRow=android.widget.LinearLayout(this).apply { gravity=android.view.Gravity.END;orientation=android.widget.LinearLayout.HORIZONTAL }
+        clockLabel=android.widget.TextView(this).apply { gravity=android.view.Gravity.CENTER; textSize=18f;setTextColor(gold);setPadding(dp(3),dp(8),dp(3),dp(8));isFocusable=false }
+        fullButton=actionLabel("전체화면"){triggerFullscreenFromButton()}
+        addMenuButton("검색"){showTvSearchDialog()}
+        addMenuButton("홈"){navigateMenu("홈")}
+        categories.forEach { name -> addMenuButton(name){navigateMenu(name)} }
+        addMenuButton("시청기록"){showWatchHistory()}
+        addMenuButton("설정"){showSettings()}
+        if(isTvMode)addMenuButton("앱 종료"){showExitDialog()}
+        rootLayout.removeView(webView)
+        rootLayout.addView(chrome,0,FrameLayout.LayoutParams(-1,-1))
+        chrome.addView(menuPanel)
+        chrome.addView(webView)
+        arrangeChrome()
+        updateChrome(targetUrl)
+        chromeHandler.post(clockTick)
+    }
+    private fun arrangeChrome() {
+        if(!nativeShell||!::chrome.isInitialized)return
+        // Only rearrange native controls; the WebView remains attached, including during rotation.
+        menuButtons.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        (fullButton.parent as? ViewGroup)?.removeView(fullButton)
+        (clockLabel.parent as? ViewGroup)?.removeView(clockLabel)
+        (navButtons.parent as? ViewGroup)?.removeView(navButtons)
+        (utilityRow.parent as? ViewGroup)?.removeView(utilityRow)
+        menuPanel.removeAllViews()
+        chrome.orientation=if(sideLayout)android.widget.LinearLayout.HORIZONTAL else android.widget.LinearLayout.VERTICAL
+        menuPanel.layoutParams=if(sideLayout)android.widget.LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.14f).toInt().coerceIn(110,200)),-1) else android.widget.LinearLayout.LayoutParams(-1,-2)
+        webView.layoutParams=if(sideLayout)android.widget.LinearLayout.LayoutParams(0,-1,1f) else android.widget.LinearLayout.LayoutParams(-1,0,1f)
+        menuPanel.setPadding(dp(5),dp(4),dp(5),dp(4))
+        if(sideLayout){
+            menuPanel.setBackgroundColor(ink)
+            menuPanel.addView(clockLabel,android.widget.LinearLayout.LayoutParams(-1,-2))
+            val scroll=android.widget.ScrollView(this).apply { isFillViewport=true;isFocusable=false }
+            navButtons.orientation=android.widget.LinearLayout.VERTICAL
+            navButtons.gravity=android.view.Gravity.CENTER_VERTICAL
+            scroll.addView(navButtons,android.widget.FrameLayout.LayoutParams(-1,-2))
+            menuPanel.addView(scroll,android.widget.LinearLayout.LayoutParams(-1,0,1f))
+            val order=listOf("검색","홈")+categories+listOf("시청기록")
+            order.forEach { name -> navButtons.addView(menuButtons.getValue(name),android.widget.LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)}) }
+            listOf("앱 종료","설정").forEach { name -> menuButtons[name]?.let { menuPanel.addView(it,android.widget.LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)}) } }
+            if(!isTvMode)menuPanel.addView(fullButton,android.widget.LinearLayout.LayoutParams(-1,-2))
+            val ordered=order.mapNotNull{menuButtons[it]}+listOfNotNull(menuButtons["앱 종료"],menuButtons["설정"])
+            ordered.forEachIndexed { i,b ->
+                b.nextFocusUpId=ordered[(i-1).coerceAtLeast(0)].id
+                b.nextFocusDownId=ordered[(i+1).coerceAtMost(ordered.lastIndex)].id
+                b.nextFocusLeftId=b.id
+            }
+        }else{
+            menuPanel.setBackgroundColor(Color.BLACK)
+            val header=android.widget.LinearLayout(this).apply { gravity=android.view.Gravity.CENTER_VERTICAL }
+            header.addView(menuButtons.getValue("홈"),android.widget.LinearLayout.LayoutParams(-2,-2))
+            val scroll=android.widget.HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false;isFillViewport=true}
+            navButtons.orientation=android.widget.LinearLayout.HORIZONTAL
+            navButtons.gravity=android.view.Gravity.CENTER_VERTICAL
+            scroll.addView(navButtons,android.widget.FrameLayout.LayoutParams(-2,-2))
+            // Home/search remain visible even on 320dp wide phones.
+            (listOf("영화","드라마","예능","시사교양","애니")).forEach { name ->
+                navButtons.addView(menuButtons.getValue(name),android.widget.LinearLayout.LayoutParams(-2,-2).apply{leftMargin=dp(3);rightMargin=dp(3)})
+            }
+            header.addView(scroll,android.widget.LinearLayout.LayoutParams(0,-2,1f))
+            header.addView(menuButtons.getValue("검색"),android.widget.LinearLayout.LayoutParams(-2,-2))
+            menuPanel.addView(header,android.widget.LinearLayout.LayoutParams(-1,-2))
+            listOf(menuButtons.getValue("시청기록"),menuButtons.getValue("설정"),fullButton).forEach { b ->
+                b.minHeight=dp(34);b.textSize=13f
+                utilityRow.addView(b,android.widget.LinearLayout.LayoutParams(-2,-2).apply{leftMargin=dp(5)})
+            }
+            menuPanel.addView(utilityRow,android.widget.LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)})
+        }
+        chromeHandler.removeCallbacks(clockTick)
+        chromeHandler.post(clockTick)
+    }
+    private fun updateChrome(url: String?) {
+        if(!nativeShell||!::menuPanel.isInitialized)return
+        if(isHomeUrl(url))activeCategory="홈"
+        menuPanel.visibility=if(isImmersionMode||customView!=null)View.GONE else View.VISIBLE
+        menuButtons.forEach { (name,b) -> paintMenu(b,name==activeCategory) }
+        val play=isVodPlayUrl(url)
+        fullButton.visibility=if(play&&!isTvMode&&!sideLayout)View.VISIBLE else View.GONE
+        if(!sideLayout) {
+            menuButtons["시청기록"]?.visibility=if(play)View.GONE else View.VISIBLE
+            menuButtons["설정"]?.visibility=if(play)View.GONE else View.VISIBLE
+        } else {
+            menuButtons["시청기록"]?.visibility=View.VISIBLE
+            menuButtons["설정"]?.visibility=View.VISIBLE
+        }
+    }
+    private fun changeLayoutIfNeeded(config: Configuration=resources.configuration,reload:Boolean) {
+        if(isDestroyed||appStopped||!nativeShell||!isTablet||isTvMode||isVodPlayUrl(webView.url)||isImmersionMode||customView!=null)return
+        val next=desiredSide(config)
+        if(next==sideLayout)return
+        sideLayout=next;arrangeChrome();updateChrome(webView.url)
+        if(reload)webView.reload()
+    }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        changeLayoutIfNeeded(newConfig,true)
+    }
+    private fun showExitDialog() {
+        val d=AlertDialog.Builder(this).setTitle("MTV").setMessage("앱을 종료하시겠습니까?")
+            .setNegativeButton("취소",null).setPositiveButton("종료"){_,_->finish()}.create()
+        d.setOnShowListener{d.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()}
+        d.show()
+    }
+    @Suppress("DEPRECATION")
+    private fun showSettings() {
+        if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
+        val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
+        fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.23"}catch(_:Exception){"1.0.23"}
+        line("현재 버전  "+version)
+        val latest=line("최신 버전  확인 전")
+        body.addView(actionLabel("최신 버전 확인"){
+            latest.text="최신 버전  확인 중…"
+            Thread{
+                var result="확인 실패 (네트워크 또는 비공개 저장소)"
+                var conn:java.net.HttpURLConnection?=null
+                try{
+                    val c=java.net.URL("https://api.github.com/repos/hhyk-627/mtv-browser/releases/latest").openConnection() as java.net.HttpURLConnection
+                    conn=c;c.connectTimeout=5000;c.readTimeout=5000;c.instanceFollowRedirects=false
+                    c.setRequestProperty("Accept","application/vnd.github+json")
+                    result=when(c.responseCode){
+                        200 -> JSONObject(c.inputStream.bufferedReader().use{it.readText()}).optString("tag_name").take(80).ifBlank{"배포 버전 정보 없음"}
+                        404 -> "공개 정식 릴리스 없음"
+                        else -> "확인 실패 (HTTP "+c.responseCode+")"
+                    }
+                }catch(_:Exception){}finally{conn?.disconnect()}
+                runOnUiThread{if(!isDestroyed&&settingsDialog?.isShowing==true)latest.text="최신 버전  "+result}
+            }.start()
+        })
+        if(isTablet||isTvMode){
+            line("기기 날짜/시간 자동 사용")
+            listOf("show_time" to "시간 표시","show_date" to "날짜 표시").forEach{(key,label)->
+                body.addView(android.widget.CheckBox(this).apply{
+                    text=label;isChecked=prefs.getBoolean(key,true)
+                    setOnCheckedChangeListener{_,checked->prefs.edit().putBoolean(key,checked).apply();chromeHandler.removeCallbacks(clockTick);chronoTickNow()}
+                })
+            }
+        }
+        if(isTablet&&!isTvMode){
+            line("태블릿 메뉴 배치")
+            val group=android.widget.RadioGroup(this)
+            listOf("auto" to "자동 (세로: 상단 / 가로: 왼쪽)","top" to "항상 상단","side" to "항상 왼쪽").forEach{(key,label)->
+                val rb=android.widget.RadioButton(this).apply{id=View.generateViewId();text=label;tag=key}
+                group.addView(rb)
+                if(prefs.getString("tablet_layout","auto")==key)group.check(rb.id)
+            }
+            body.addView(group)
+            group.setOnCheckedChangeListener{g,id->
+                val mode=g.findViewById<View>(id)?.tag as? String ?: return@setOnCheckedChangeListener
+                prefs.edit().putString("tablet_layout",mode).apply()
+            }
+        }
+        body.addView(actionLabel("이미지 / 웹 캐시 정리"){
+            val d=AlertDialog.Builder(this).setTitle("캐시 정리").setMessage("캐시를 정리합니다. 시청기록은 유지되며 다음 이미지 로딩은 느릴 수 있습니다.")
+                .setNegativeButton("취소",null).setPositiveButton("정리"){_,_->webView.clearCache(true);android.widget.Toast.makeText(this,"캐시 정리 완료",android.widget.Toast.LENGTH_SHORT).show()}.create()
+            d.setOnShowListener{d.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()};d.show()
+        })
+        line("앱 내 설치 업데이트는 정식 배포 준비 후 지원합니다.")
+        val scroll=android.widget.ScrollView(this).apply{addView(body)}
+        val dialog=AlertDialog.Builder(this).setTitle("설정").setView(scroll).setPositiveButton("닫기",null).create()
+        settingsDialog=dialog
+        dialog.setOnDismissListener{settingsDialog=null;changeLayoutIfNeeded(reload=true);if(isTvMode&&nativeShell&&!isDestroyed&&!appStopped)menuButtons["설정"]?.requestFocus()}
+        dialog.show()
+    }
+    private fun chronoTickNow(){if(nativeShell&&::clockLabel.isInitialized)chromeHandler.post(clockTick)}
+
+    private fun nativeMenuScript(): String = """
+        (function(){
+            if(window!==window.top||location.origin!=='https://meetgo20.top'||!window.MtvMenu)return;
+            var menu=document.querySelector('.ewave-header__menu');
+            if(menu){
+                var items=Array.from(menu.querySelectorAll('a[href]')).map(function(a){
+                    var name=(a.textContent||a.title||'').replace(/\s+/g,'');
+                    if(['드라마','영화','예능','시사교양','애니'].indexOf(name)<0)return null;
+                    var u;try{u=new URL(a.href,location.href);}catch(e){return null;}
+                    if(u.origin!==location.origin||!/^\/(?:index[.]php\/)?vod\/(?:type|show)(?:\/|$)/.test(u.pathname))return null;
+                    return {name:name,href:u.href,active:u.pathname===location.pathname||!!a.closest('.active,.on,.current')};
+                }).filter(Boolean);
+                if(items.length)window.MtvMenu.postMessage('native-menu:'+JSON.stringify({page:location.href,items:items}));
+            }
+            window.__mtvSubmitNativeSearch=function(value){
+                var f=document.querySelector('.ewave-header__search form, #mtv-search-overlay form');
+                if(!f)return false;
+                var u;try{u=new URL(f.getAttribute('action')||location.href,location.href);}catch(e){return false;}
+                var field=f.querySelector('input[name="wd"]'),q=String(value||'').trim();
+                if(!field||!q||u.origin!==location.origin||u.pathname.indexOf('/vod/search')<0||f.__mtvSubmitting)return false;
+                field.value=q;if(f.checkValidity&&!f.checkValidity())return false;
+                f.__mtvSubmitting=true;
+                try{
+                    var b=f.querySelector('button[type="submit"],input[type="submit"]');
+                    if(f.requestSubmit){if(b)f.requestSubmit(b);else f.requestSubmit();}
+                    else if(b)b.click();else HTMLFormElement.prototype.submit.call(f);
+                }catch(e){f.__mtvSubmitting=false;return false;}
+                setTimeout(function(){f.__mtvSubmitting=false;},1000);return true;
+            };
+        })();
+    """.trimIndent()
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,6 +433,8 @@ class MainActivity : AppCompatActivity() {
         isTvMode = uiModeManager.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
 
+        isTablet = !isTvMode && resources.configuration.smallestScreenWidthDp >= 600
+        sideLayout = desiredSide()
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -125,8 +466,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootLayout)
 
         setupWebView()
+        buildNativeChrome()
+        saveWatchHistory(readWatchHistory())
         setupBackNavigation()
-        if (isTvMode) webView.requestFocus()
+        if (isTvMode) { if(nativeShell) nativeMenuFocus() else webView.requestFocus() }
         webView.loadUrl(targetUrl)
     }
 
@@ -197,6 +540,16 @@ class MainActivity : AppCompatActivity() {
                     if (!isTvMode) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
                 isImmersionMode = false
+                if(nativeShell){
+                    if(isVodPlayUrl(url)||watchUrl(url.orEmpty(),"detail")!=null||Uri.parse(url.orEmpty()).path.orEmpty().contains("/vod/search")){
+                        holdMenuFocus=false
+                        if(isTvMode)webView.requestFocus()
+                    }
+                    if(isTablet&&!isTvMode&&!isVodPlayUrl(url)&&desiredSide()!=sideLayout){
+                        sideLayout=desiredSide();arrangeChrome()
+                    }
+                    updateChrome(url)
+                }
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -222,6 +575,7 @@ class MainActivity : AppCompatActivity() {
                 if (view?.url != url || isDestroyed) return
                 updateScreenAwake(url)
                 installPageUi(url)
+                if(nativeShell){pendingMenuUrl=null;webView.evaluateJavascript(nativeMenuScript(),null);updateChrome(url)}
                 refreshPageUi()
                 // 로딩 도중 뒤늦게 추가되는 메뉴/회차만 한 번 확인합니다.
                 val generation = pageGeneration
@@ -254,6 +608,7 @@ class MainActivity : AppCompatActivity() {
                 customViewContainer.addView(view)
                 customViewContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
+                updateChrome(webView.url)
                 if (isTvMode) {
                     customViewContainer.isFocusableInTouchMode = true
                     if (!view.requestFocus()) customViewContainer.requestFocus()
@@ -278,6 +633,7 @@ class MainActivity : AppCompatActivity() {
                 webView.visibility = View.VISIBLE
                 showSystemBars()
                 isImmersionMode = false
+                updateChrome(webView.url)
                 webView.evaluateJavascript("document.documentElement.classList.remove('mtv-phone-immersive'); document.querySelectorAll('.mtv-immersive-player').forEach(function(e){e.classList.remove('mtv-immersive-player');}); window.__mtvSetOuterFullscreen && window.__mtvSetOuterFullscreen(false);", null)
                 if (isTvMode) {
                     webView.requestFocus()
@@ -319,10 +675,15 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(watchHistoryScript(), null)
         injectCleanupCssAndDom()
         if (isVodPlayUrl(url)) ensurePhoneAutoplayPermission()
-        if (isTvMode) webView.evaluateJavascript(tvUiScript(), null)
+        if(nativeShell){
+            webView.evaluateJavascript(nativeMenuScript(),null)
+            webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus="+holdMenuFocus+";",null)
+        }
+        if (sideLayout) webView.evaluateJavascript(tvUiScript(), null)
     }
 
     private fun refreshPageUi() {
+        if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
         webView.evaluateJavascript("""
             (function() {
                 if (window.__mtvRefreshPhoneMenu) window.__mtvRefreshPhoneMenu();
@@ -333,7 +694,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreTvFocus() {
-        if (isTvMode && !isDestroyed) {
+        if (isTvMode && !isDestroyed && !(nativeShell&&holdMenuFocus)) {
             webView.evaluateJavascript("window.__mtvRestoreTvFocus && window.__mtvRestoreTvFocus();", null)
         }
     }
@@ -352,6 +713,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleImmersionMode() {
         if (isImmersionMode) {
             isImmersionMode = false
+            updateChrome(webView.url)
             if (isTvMode) tvSpeedMenuOpen = false
             webView.evaluateJavascript("""
                 (function() {
@@ -382,6 +744,7 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()) { result ->
             if (result == "true" && generation == pageGeneration && customView == null && !isImmersionMode && !isDestroyed) {
                 isImmersionMode = true
+                updateChrome(webView.url)
                 hideSystemBars()
                 if (!isTvMode) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
@@ -393,6 +756,8 @@ class MainActivity : AppCompatActivity() {
     private fun setupPlayback() {
         documentStartSupported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         messageListenerSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        nativeShell = messageListenerSupported
+        if(!nativeShell)sideLayout=isTvMode
 
         if (messageListenerSupported) {
             WebViewCompat.addWebMessageListener(
@@ -403,6 +768,12 @@ class MainActivity : AppCompatActivity() {
                 val current = Uri.parse(webView.url.orEmpty())
                 if (current.scheme != "https" || current.host != "meetgo20.top") return@addWebMessageListener
                 val rawMessage = message.data.orEmpty()
+                if(rawMessage.startsWith("native-menu:")){
+                    publishMenu(rawMessage.removePrefix("native-menu:"));return@addWebMessageListener
+                }
+                if(rawMessage=="native-menu-focus"){
+                    nativeMenuFocus();return@addWebMessageListener
+                }
                 if (rawMessage == "watch-history-open") {
                     if (customView == null && !isImmersionMode) showWatchHistory()
                     return@addWebMessageListener
@@ -417,12 +788,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (isTvMode && message.data == "tv-exit") {
                     if (customView == null && !isImmersionMode) {
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle("MTV")
-                            .setMessage("앱을 종료하시겠습니까?")
-                            .setNegativeButton("취소", null)
-                            .setPositiveButton("종료") { _, _ -> finish() }
-                            .show()
+                        showExitDialog()
                     }
                     return@addWebMessageListener
                 }
@@ -432,7 +798,7 @@ class MainActivity : AppCompatActivity() {
                     return@addWebMessageListener
                 }
                 if (!isVodPlayUrl(webView.url)) return@addWebMessageListener
-                if (isTvMode && metric.matches(Regex("tv-player-(ready|play-request|playing):[0-9]{1,6}"))) {
+                if (isTvMode && metric.matches(Regex("tv-player-(ready|play-request|playing|loadedmetadata|loadeddata|canplay|waiting|stalled):[0-9]{1,6}"))) {
                     if (playbackPageStartedAt > 0L) logTvPerf(metric + ", page elapsed=" + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
                     return@addWebMessageListener
                 }
@@ -469,7 +835,7 @@ class MainActivity : AppCompatActivity() {
 
     // TV 키보드의 검색 액션을 직접 처리하되 제출은 사이트의 원래 form을 사용합니다.
     private fun showTvSearchDialog() {
-        if (!isTvMode || isDestroyed || appStopped || tvSearchDialog?.isShowing == true) return
+        if ((!isTvMode && !nativeShell) || isDestroyed || appStopped || tvSearchDialog?.isShowing == true) return
         val generation = pageGeneration
         val input = EditText(this).apply {
             hint = "검색어를 입력하세요"
@@ -504,9 +870,12 @@ class MainActivity : AppCompatActivity() {
             submitted = true
             dialog.dismiss()
             webView.evaluateJavascript(
-                "window.__mtvSubmitTvSearch && window.__mtvSubmitTvSearch(" + JSONObject.quote(query) + ");",
-                null
-            )
+                "(window.__mtvSubmitNativeSearch || window.__mtvSubmitTvSearch || function(){return false;})(" + JSONObject.quote(query) + ");"
+            ) { result ->
+                if(result!="true"&&!isDestroyed)android.widget.Toast.makeText(this,"검색 준비가 되지 않았습니다. 다시 시도하세요.",android.widget.Toast.LENGTH_SHORT).show()
+            }
+            holdMenuFocus=false
+            if(isTvMode)webView.requestFocus()
         }
         input.setOnEditorActionListener { _, action, event ->
             val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER || event?.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
@@ -526,7 +895,7 @@ class MainActivity : AppCompatActivity() {
         }
         dialog.setOnDismissListener {
             if (tvSearchDialog === dialog) tvSearchDialog = null
-            if (!submitted && !isDestroyed && !appStopped) restoreTvFocus()
+            if (!submitted && !isDestroyed && !appStopped) { if(nativeShell&&isTvMode)menuButtons["검색"]?.requestFocus() else restoreTvFocus() }
         }
         dialog.setOnShowListener {
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener { submit() }
@@ -564,7 +933,7 @@ class MainActivity : AppCompatActivity() {
         try {
             val data = JSONArray(getSharedPreferences("mtv_watch_history", MODE_PRIVATE)
                 .getString("entries", "[]") ?: "[]")
-            for (i in 0 until minOf(data.length(), 100)) {
+            for (i in 0 until minOf(data.length(), 10)) {
                 val obj = data.optJSONObject(i) ?: continue
                 val play = watchUrl(obj.optString("play"), "play") ?: continue
                 val detail = watchUrl(obj.optString("detail"), "detail").orEmpty()
@@ -577,7 +946,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveWatchHistory(entries: List<WatchEntry>) {
         val data = JSONArray()
-        entries.take(100).forEach { item ->
+        entries.take(10).forEach { item ->
             data.put(JSONObject().put("title", item.title).put("episode", item.episode)
                 .put("detail", item.detail).put("play", item.play).put("watchedAt", item.watchedAt))
         }
@@ -608,60 +977,81 @@ class MainActivity : AppCompatActivity() {
 
     private fun showWatchHistory(deleteMode: Boolean = false) {
         if (isDestroyed || appStopped || watchHistoryDialog?.isShowing == true) return
-        val entries = readWatchHistory()
-        val builder = AlertDialog.Builder(this)
-            .setTitle(if (deleteMode) "시청기록 삭제 — 항목 선택" else "시청기록 (" + entries.size + ")")
-            .setPositiveButton("닫기", null)
-        if (entries.isEmpty()) {
-            builder.setMessage("시청기록이 없습니다.")
-        } else {
-            val formatter = java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.getDefault())
-            val labels = entries.map { item ->
-                val episode = if (item.episode.isNotBlank()) " · " + item.episode else ""
-                val target = if (item.detail.isBlank()) " · 회차 목록 미확인" else ""
-                item.title + episode + "\n" + formatter.format(java.util.Date(item.watchedAt)) + target
-            }.toTypedArray()
-            builder.setItems(labels) { _, index ->
-                val item = entries.getOrNull(index) ?: return@setItems
-                if (deleteMode) {
-                    watchHistoryDialog = null
-                    AlertDialog.Builder(this).setTitle("시청기록 삭제")
-                        .setMessage(item.title + " 기록을 삭제하시겠습니까?")
-                        .setNegativeButton("취소") { _, _ -> showWatchHistory(true) }
-                        .setPositiveButton("삭제") { _, _ ->
-                            val current = readWatchHistory()
-                            current.removeAll { it.play == item.play }
-                            saveWatchHistory(current)
-                            showWatchHistory(true)
-                        }.show()
-                } else if (item.detail.isNotEmpty()) {
-                    webView.loadUrl(item.detail)
-                } else {
-                    AlertDialog.Builder(this).setTitle("회차 목록 미확인")
-                        .setMessage("이 작품의 상세 페이지 주소를 확인하지 못했습니다. 마지막 재생 화면을 여시겠습니까?")
-                        .setNegativeButton("취소") { _, _ -> showWatchHistory() }
-                        .setPositiveButton("재생 화면 열기") { _, _ -> webView.loadUrl(item.play) }
-                        .show()
-                }
-            }
-            builder.setNeutralButton(if (deleteMode) "목록" else "개별 삭제") { _, _ ->
-                watchHistoryDialog = null
-                showWatchHistory(!deleteMode)
-            }
-            builder.setNegativeButton("전체 삭제") { _, _ ->
-                watchHistoryDialog = null
-                AlertDialog.Builder(this).setTitle("시청기록 전체 삭제")
-                    .setMessage("이 기기의 모든 시청기록을 삭제하시겠습니까?")
-                    .setNegativeButton("취소") { _, _ -> showWatchHistory(deleteMode) }
-                    .setPositiveButton("삭제") { _, _ -> saveWatchHistory(emptyList()); showWatchHistory() }
-                    .show()
-            }
+        val entries=readWatchHistory()
+        val body=android.widget.LinearLayout(this).apply {
+            orientation=android.widget.LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(16,16,16))
+            setPadding(dp(14),dp(12),dp(14),dp(12))
         }
-        val dialog = builder.create()
-        watchHistoryDialog = dialog
-        dialog.setOnDismissListener {
-            if (watchHistoryDialog === dialog) watchHistoryDialog = null
-            if (isTvMode && !isDestroyed && !appStopped) restoreTvFocus()
+        val header=android.widget.LinearLayout(this).apply{gravity=android.view.Gravity.CENTER_VERTICAL}
+        val heading=android.widget.TextView(this).apply { text="시청기록 ("+entries.size+"/10)";textSize=19f;setTextColor(Color.WHITE) }
+        header.addView(heading,android.widget.LinearLayout.LayoutParams(0,-2,1f))
+        body.addView(header)
+        val dialog=AlertDialog.Builder(this).setView(body).create()
+        watchHistoryDialog=dialog
+        fun confirmDelete(item:WatchEntry?){
+            dialog.dismiss()
+            val d=AlertDialog.Builder(this).setTitle(if(item==null)"전체 삭제" else "시청기록 삭제")
+                .setMessage(if(item==null)"이 기기의 모든 시청기록을 삭제하시겠습니까?" else item.title+" 기록을 삭제하시겠습니까?")
+                .setNegativeButton("취소"){_,_->showWatchHistory()}
+                .setPositiveButton("삭제"){_,_->
+                    val current=readWatchHistory()
+                    if(item==null)current.clear() else current.removeAll{it.play==item.play}
+                    saveWatchHistory(current);showWatchHistory()
+                }.create()
+            d.setOnCancelListener{showWatchHistory()}
+            d.setOnShowListener{d.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()}
+            d.show()
+        }
+        val clear=actionLabel("전체 삭제"){confirmDelete(null)}
+        clear.isEnabled=entries.isNotEmpty();header.addView(clear,android.widget.LinearLayout.LayoutParams(-2,-2))
+        val list=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(0,dp(6),0,dp(6))}
+        val scroll=android.widget.ScrollView(this).apply{isFillViewport=false;isFocusable=false;addView(list)}
+        val maxHeight=(resources.displayMetrics.heightPixels*0.55f).toInt()
+        body.addView(scroll,android.widget.LinearLayout.LayoutParams(-1,if(entries.size>4)maxHeight else -2))
+        val close=actionLabel("닫기"){dialog.dismiss()}
+        val format=java.text.SimpleDateFormat("MM/dd HH:mm",java.util.Locale.getDefault())
+        val rows=mutableListOf<android.widget.TextView>()
+        val deletes=mutableListOf<android.widget.TextView>()
+        if(entries.isEmpty())list.addView(android.widget.TextView(this).apply{text="시청기록이 없습니다.";textSize=16f;setTextColor(Color.LTGRAY);setPadding(dp(8),dp(18),dp(8),dp(18))})
+        entries.forEach{item->
+            val row=android.widget.LinearLayout(this).apply{gravity=android.view.Gravity.CENTER_VERTICAL;setPadding(0,dp(3),0,dp(3))}
+            val main=actionLabel(item.title+(if(item.episode.isNotBlank())" · "+item.episode else "")+"\n"+format.format(java.util.Date(item.watchedAt))){
+                dialog.dismiss()
+                holdMenuFocus=false
+                if(isTvMode)webView.requestFocus()
+                if(item.detail.isNotEmpty())webView.loadUrl(item.detail)
+                else {
+                    val d=AlertDialog.Builder(this).setTitle("회차 목록 미확인")
+                        .setMessage("이 작품의 상세 페이지 주소를 확인하지 못했습니다. 마지막 재생 화면을 여시겠습니까?")
+                        .setNegativeButton("취소"){_,_->showWatchHistory()}
+                        .setPositiveButton("재생 화면 열기"){_,_->webView.loadUrl(item.play)}.create()
+                    d.setOnCancelListener{showWatchHistory()};d.show()
+                }
+            }.apply{gravity=android.view.Gravity.CENTER_VERTICAL;minHeight=dp(63);maxLines=3;textSize=15f}
+            val del=actionLabel("삭제"){confirmDelete(item)}
+            rows.add(main);deletes.add(del)
+            row.addView(main,android.widget.LinearLayout.LayoutParams(0,-2,1f))
+            row.addView(del,android.widget.LinearLayout.LayoutParams(-2,-2).apply{leftMargin=dp(7)})
+            list.addView(row,android.widget.LinearLayout.LayoutParams(-1,-2))
+        }
+        body.addView(close,android.widget.LinearLayout.LayoutParams(-1,-2))
+        rows.forEachIndexed{i,r->
+            val d=deletes[i]
+            r.nextFocusRightId=d.id;d.nextFocusLeftId=r.id
+            r.nextFocusUpId=rows.getOrNull(i-1)?.id?:clear.id
+            r.nextFocusDownId=rows.getOrNull(i+1)?.id?:close.id
+            d.nextFocusUpId=deletes.getOrNull(i-1)?.id?:clear.id
+            d.nextFocusDownId=deletes.getOrNull(i+1)?.id?:close.id
+        }
+        clear.nextFocusDownId=rows.firstOrNull()?.id?:close.id
+        close.nextFocusUpId=rows.lastOrNull()?.id?:clear.id
+        dialog.setOnShowListener { if(isTvMode)(rows.firstOrNull()?:close).requestFocus() }
+        dialog.setOnDismissListener{
+            if(watchHistoryDialog===dialog)watchHistoryDialog=null
+            if(isTvMode&&!isDestroyed&&!appStopped){
+                if(nativeShell&&holdMenuFocus)menuButtons["시청기록"]?.requestFocus()
+                else restoreTvFocus()
+            }
         }
         dialog.show()
     }
@@ -767,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
     private fun commonEarlyStyleScript(): String = """
         (function(){
             if (window !== window.top || location.origin !== 'https://meetgo20.top') return;
-            var tv=$isTvMode;
+            var tv=$isTvMode, native=$nativeShell, tablet=$isTablet;
             function install(){
                 var root=document.documentElement;
                 if (!root) return false;
@@ -775,6 +1165,8 @@ class MainActivity : AppCompatActivity() {
                 var s=document.createElement('style');
                 s.id='mtv-early-style';
                 root.classList.add('mtv-poster-boot');
+                if(native)root.classList.add('mtv-native-chrome');
+                if(tablet)root.classList.add('mtv-tablet');
                 if(tv)root.classList.add('mtv-tv-grid-pending');
                 s.textContent=`
                     html .ewave-header__logo{display:none!important}
@@ -785,6 +1177,24 @@ class MainActivity : AppCompatActivity() {
                     html.mtv-poster-boot div.ewave-vodlist__thumb[data-original]:not(.mtv-poster-ready),
                     html div.ewave-vodlist__thumb.mtv-poster-waiting{background-image:none!important}
                     html div.ewave-vodlist__thumb.mtv-poster-ready{background-image:var(--mtv-poster-image)!important}
+                `;
+                if(native)s.textContent+=`
+                    html.mtv-native-chrome header#header-top,
+                    html.mtv-native-chrome header.ewave-header__top,
+                    html.mtv-native-chrome .ewave-header,
+                    html.mtv-native-chrome #mtv-phone-home-tools,
+                    html.mtv-native-chrome .mtv-phone-menu-shell,
+                    html.mtv-native-chrome.mtv-tv-layout .mtv-tv-sidebar {display:none!important}
+                    html.mtv-native-chrome:not(.mtv-tv-layout):not(.mtv-phone-immersive) body{padding-top:8px!important;margin-top:0!important}
+                    html.mtv-native-chrome.mtv-tv-layout:not(.mtv-phone-immersive) body{padding-left:var(--mtv-gap,12px)!important}
+                    @media(min-width:540px){
+                        html.mtv-tablet.mtv-native-chrome:not(.mtv-tv-layout) ul.ewave-vodlist > li:has(.ewave-vodlist__box),
+                        html.mtv-tablet.mtv-native-chrome:not(.mtv-tv-layout) .tab-content.ewave-pannel_bd > li:has(.ewave-vodlist__box) {width:25%!important;clear:none!important}
+                    }
+                    @media(min-width:900px){
+                        html.mtv-tablet.mtv-native-chrome:not(.mtv-tv-layout) ul.ewave-vodlist > li:has(.ewave-vodlist__box),
+                        html.mtv-tablet.mtv-native-chrome:not(.mtv-tv-layout) .tab-content.ewave-pannel_bd > li:has(.ewave-vodlist__box) {width:20%!important;clear:none!important}
+                    }
                 `;
                 if(tv)s.textContent+=`
                     html:not(.mtv-tv-header-fallback) header#header-top,
@@ -914,7 +1324,7 @@ class MainActivity : AppCompatActivity() {
                     if(mtvTvBridge)notifyNative('tv-player-ready:0');
                 }
                 if(mtvTvBridge&&event.data.mtv==='tv-perf'&&event.data.value&&
-                    ['play-request','playing'].indexOf(event.data.value.stage)!==-1){
+                    ['play-request','playing','loadedmetadata','loadeddata','canplay','waiting','stalled'].indexOf(event.data.value.stage)!==-1){
                     var elapsed=Number(event.data.value.elapsed);
                     if(Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=999999)
                         notifyNative('tv-player-'+event.data.value.stage+':'+Math.floor(elapsed));
@@ -1272,6 +1682,14 @@ class MainActivity : AppCompatActivity() {
                     if (e.isTrusted && !done) { stop(); }
                 }, true);
             });
+            if(mtvTv){
+                var stages=new Set();
+                ['loadedmetadata','loadeddata','canplay','waiting','stalled'].forEach(function(name){
+                    document.addEventListener(name,function(e){
+                        if(e.target&&e.target.tagName==='VIDEO'&&!stages.has(name)){stages.add(name);tvPerf(name);}
+                    },true);
+                });
+            }
             ['loadedmetadata', 'canplay'].forEach(function(name) {
                 document.addEventListener(name, check, true);
             });
@@ -1287,7 +1705,7 @@ class MainActivity : AppCompatActivity() {
     """.trimIndent()
 
     private fun injectCleanupCssAndDom() {
-        val phoneMenuEnabled = !isTvMode
+        val phoneMenuEnabled = !sideLayout && !nativeShell
         val js = """
             (function() {
                 if (location.origin !== "https://meetgo20.top" || window !== window.top) return;
@@ -1669,6 +2087,15 @@ class MainActivity : AppCompatActivity() {
                     var posterSelector='div.ewave-vodlist__thumb[data-original]';
                     var posterStates=new WeakMap(), watchedPosters=new WeakSet(), activePosters=new Set(), pendingPosters=new Set();
                     var posterTimer=0, posterObserver=null, styleObserver=null, fallbackBound=false;
+                    var recentUrls=new Set();
+                    try{var prior=JSON.parse(sessionStorage.getItem('mtv-poster-recent-v23')||'[]');
+                        if(Array.isArray(prior))prior.slice(-80).forEach(function(u){if(typeof u==='string'&&u.length<2048)recentUrls.add(u);});
+                    }catch(e){}
+                    function rememberImage(u){
+                        if(!u||u.length>=2048||recentUrls.has(u))return;
+                        recentUrls.add(u);
+                        if(recentUrls.size>80)recentUrls.delete(recentUrls.values().next().value);
+                    }
                     function source(raw){
                         try{
                             var u=new URL(raw||'',location.href);
@@ -1686,6 +2113,7 @@ class MainActivity : AppCompatActivity() {
                     function lock(el,st){
                         if(st.ready||!el.isConnected)return;
                         st.ready=true;
+                        rememberImage(st.url);
                         el.style.setProperty('--mtv-poster-image','url('+JSON.stringify(st.url)+')');
                         el.classList.add('mtv-poster-ready');el.classList.remove('mtv-poster-waiting');
                         pendingPosters.delete(el);
@@ -1713,7 +2141,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if(posterObserver&&!st.ready)posterObserver.observe(el);
                         // The existing site lazy loader has already selected this real image.
-                        if(!st.ready&&rawBackground(el)===u)lock(el,st);
+                        if(!st.ready&&(rawBackground(el)===u||(recentUrls.has(u)&&near(el))))lock(el,st);
                     }
                     function schedule(){
                         if(!posterTimer&&pendingPosters.size&&!document.hidden)posterTimer=setTimeout(batch,180);
@@ -1728,7 +2156,7 @@ class MainActivity : AppCompatActivity() {
                             if(!st||st.ready){pendingPosters.delete(el);continue;}
                             if(!st.nearSince)st.nearSince=now;
                             // Allow the site's own loader to complete first; only one stable CSS source is selected.
-                            if(now-st.nearSince>=1800&&count<5){lock(el,st);count++;}
+                            if((recentUrls.has(st.url)||now-st.nearSince>=1800)&&count<5){lock(el,st);count++;}
                         }
                         schedule();
                     }
@@ -1791,6 +2219,7 @@ class MainActivity : AppCompatActivity() {
                         if(!posterObserver)collect();
                     };
                     window.addEventListener('pagehide',function(){
+                        try{sessionStorage.setItem('mtv-poster-recent-v23',JSON.stringify(Array.from(recentUrls)));}catch(e){}
                         if(posterTimer)clearTimeout(posterTimer);posterTimer=0;
                         pendingPosters.clear();activePosters.forEach(function(el){var st=posterStates.get(el);if(st)st.nearSince=0;});activePosters.clear();
                         if(posterObserver)posterObserver.disconnect();posterObserver=null;
@@ -2015,7 +2444,7 @@ class MainActivity : AppCompatActivity() {
             var root = document.documentElement;
             root.classList.add('mtv-tv-mode');
             var playPage = location.pathname.indexOf('/vod/play/') !== -1;
-            var playerBridgeAvailable = $documentStartSupported;
+            var playerBridgeAvailable = $documentStartSupported, nativeChrome=$nativeShell, remote=$isTvMode;
             var detailPage = location.pathname.indexOf('/vod/detail/') !== -1;
             var searchPage = location.pathname.indexOf('/vod/search') !== -1;
             var isBackNavigation=false;
@@ -2381,7 +2810,7 @@ class MainActivity : AppCompatActivity() {
             function updateClock(){
                 if(clockTimer)clearTimeout(clockTimer);
                 clockTimer=0;
-                if(document.hidden||!nav||!nav.isConnected)return;
+                if(nativeChrome||document.hidden||!nav||!nav.isConnected)return;
                 var time=nav.querySelector('.mtv-tv-clock-time'), date=nav.querySelector('.mtv-tv-clock-date');
                 if(!time||!date)return;
                 var now=new Date(), pad=function(n){return ('0'+n).slice(-2);};
@@ -2442,7 +2871,7 @@ class MainActivity : AppCompatActivity() {
                     clockTime.className='mtv-tv-clock-time';clockDate.className='mtv-tv-clock-date';
                     brand.appendChild(clockTime);brand.appendChild(clockDate);
                     nav.appendChild(brand);
-                    updateClock();
+                    if(!nativeChrome)updateClock();
                     var main=document.createElement('div');
                     main.className='mtv-tv-nav-main';
                     nav.appendChild(main);
@@ -2643,7 +3072,7 @@ class MainActivity : AppCompatActivity() {
                     full.textContent = '전체화면';
                     full.onclick = function() {
                         // TV 전용 전체화면은 동일 WebView에서 CSS로 확장하여 D-pad의 일관된 경로를 보장합니다.
-                        if(playerBridgeAvailable && window.MtvMenu)window.MtvMenu.postMessage('tv-fullscreen');
+                        if(remote&&playerBridgeAvailable && window.MtvMenu)window.MtvMenu.postMessage('tv-fullscreen');
                         else if(window.__mtvOpenFullscreen)window.__mtvOpenFullscreen();
                     };
                     target(full,'player');
@@ -2854,7 +3283,7 @@ class MainActivity : AppCompatActivity() {
                 return best;
             }
             function onKey(e) {
-                if (!root.classList.contains('mtv-tv-layout') || root.classList.contains('mtv-phone-immersive')) return;
+                if (!remote || !root.classList.contains('mtv-tv-layout') || root.classList.contains('mtv-phone-immersive')) return;
                 var key=e.key, active=document.activeElement;
                 if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].indexOf(key)<0) {
                     key={37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown'}[e.keyCode] || key;
@@ -2961,6 +3390,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 // 위쪽에 선택 가능한 버튼이 없어도 문서 최상단(제목/포스터/소개)까지 올라갈 수 있습니다.
                 if (!next && key==='ArrowUp' && kind!=='menu' && kind!=='episode') scrollTopOfPage();
+                if(!next&&key==='ArrowLeft'&&nativeChrome&&window.MtvMenu){
+                    window.__mtvNativeMenuHoldingFocus=true;
+                    window.MtvMenu.postMessage('native-menu-focus');
+                    e.preventDefault();e.stopImmediatePropagation();return;
+                }
                 // 검색 첫 행으로 복귀할 때는 검색 결과의 제목까지 복원합니다.
                 navigationRects=null;
                 // 캐시 이후 대상이 숨겨졌으면 다음 입력에서 후보를 다시 계산합니다.
@@ -3034,7 +3468,7 @@ class MainActivity : AppCompatActivity() {
                     setupEpisodes();
                     setupFocusTargets();
                     if (window.__mtvTunePosters) window.__mtvTunePosters();
-                    if (!initialFocus) initialFocus=restoreFocus(true);
+                    if (remote && !window.__mtvNativeMenuHoldingFocus && !initialFocus) initialFocus=restoreFocus(true);
                 } finally {
                     // DOM 직접 추가 및 실제 목록/헤더 변경만 감시하고 반복적인 player UI 갱신은 제외합니다.
                     if(observer&&document.body){
@@ -3065,8 +3499,20 @@ class MainActivity : AppCompatActivity() {
                 });
                 if (relevant && !scheduled) {visibleTargets=null;scheduled=true;raf=setTimeout(refresh,220);}
             });
+            window.__mtvFocusContentFromMenu=function(){
+                window.__mtvNativeMenuHoldingFocus=false;
+                visibleTargets=null;
+                var all=candidates();
+                var next=playPage?all.find(function(el){return el.id==='mtv-tv-fullscreen';}):
+                    detailPage?newestEpisode(all):
+                    searchPage?all.find(function(el){return el.dataset.mtvKind==='search-play';}):
+                    all.find(function(el){return el.dataset.mtvKind==='poster';});
+                initialFocus=next?setFocus(next):restoreFocus(true);
+                if(!initialFocus)refresh();
+            };
             window.__mtvRefreshTv=refresh;
             window.__mtvRestoreTvFocus=function(){
+                if(!remote||window.__mtvNativeMenuHoldingFocus)return;
                 visibleTargets=null;
                 if(initialFocus&&restoreFocus(false))return;
                 if(!initialFocus&&restoreFocus(true)){initialFocus=true;return;}
@@ -3099,7 +3545,7 @@ class MainActivity : AppCompatActivity() {
                     playerChromeClient.onHideCustomView()
                 } else if (isImmersionMode) {
                     toggleImmersionMode()
-                } else if (isTvMode && messageListenerSupported) {
+                } else if (nativeShell || (isTvMode && messageListenerSupported)) {
                     // Native TV search is an AlertDialog and handles Back itself. No WebView round trip.
                     navigateBack()
                 } else {
@@ -3151,7 +3597,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun navigateBack() {
         val current = webView.url
-        if (isHomeUrl(current)) return // Home is the root, not browser history or app exit.
+        if (isHomeUrl(current)) {if(nativeShell&&isTvMode){activeCategory="홈";updateChrome(current);nativeMenuFocus()};return} // Home is the root
         val now = android.os.SystemClock.elapsedRealtime()
         if (lastBackNavigationAt > 0L && now - lastBackNavigationAt < 750L) return
         lastBackNavigationAt = now
@@ -3163,6 +3609,10 @@ class MainActivity : AppCompatActivity() {
         if (isTvMode && fromPlayback) {
             // Do not wait for a slow renderer or detach the iframe during fullscreen exit.
             webView.evaluateJavascript("window.__mtvLeavePlayer && window.__mtvLeavePlayer();", null)
+        }
+        if(nativeShell&&isTvMode){
+            if(fromPlayback||fromDetail){holdMenuFocus=false;webView.requestFocus()}
+            else{activeCategory="홈";updateChrome(targetUrl);nativeMenuFocus()}
         }
         val history = webView.copyBackForwardList()
         val index = history.currentIndex
@@ -3182,6 +3632,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         appStopped = false
+        if(nativeShell){chromeHandler.removeCallbacks(clockTick);chromeHandler.post(clockTick)}
         if (::webView.isInitialized && !isDestroyed) {
             updateScreenAwake(webView.url)
             webView.onResume()
@@ -3192,6 +3643,9 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         if (isTvMode && tvSpeedMenuOpen && tvFullscreenActive()) sendTvPlaybackKey("back")
         appStopped = true
+        chromeHandler.removeCallbacksAndMessages(null)
+        settingsDialog?.dismiss()
+        tvSearchDialog?.dismiss()
         if (isTvMode) {
             tvSearchDialog?.dismiss()
             tvSpeedMenuOpen = false
@@ -3220,6 +3674,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
+        chromeHandler.removeCallbacksAndMessages(null)
+        settingsDialog?.dismiss()
         tvSearchDialog?.dismiss()
         tvSearchDialog = null
         watchHistoryDialog?.dismiss()
