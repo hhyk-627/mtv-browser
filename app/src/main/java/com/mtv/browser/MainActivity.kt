@@ -78,10 +78,17 @@ class MainActivity : AppCompatActivity() {
     private var isDestroyed = false
     private var appStopped = false
     private var documentStartSupported = false
-    private var legacyFireTv = false
-    private var legacyFireMaskGeneration = -1L
-    private val legacyFireHandler = Handler(Looper.getMainLooper())
+    private var legacyTvWebView = false
+    private var legacyTvMaskGeneration = -1L
+    private var legacyTvProbePending = false
+    private val legacyTvHandler = Handler(Looper.getMainLooper())
     private var messageListenerSupported = false
+    private var tvPlayerBridgeReady = false
+    private val playbackWaitHandler = Handler(Looper.getMainLooper())
+    private var playbackWaitGeneration = -1L
+    private var playbackWaitScheduled = false
+    private var playbackWaitBanner: android.widget.TextView? = null
+    private var playbackWaitDialog: AlertDialog? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val historyReturnHandler = Handler(Looper.getMainLooper())
@@ -462,7 +469,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.29"}catch(_:Exception){"1.0.29"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.30"}catch(_:Exception){"1.0.30"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -726,7 +733,9 @@ class MainActivity : AppCompatActivity() {
                 updateScreenAwake(url)
                 if (isTvMode) tvSpeedMenuOpen = false
                 pageGeneration++
-                beginLegacyFireMask()
+                clearTvPlaybackWait()
+                tvPlayerBridgeReady = false
+                beginLegacyTvMask()
                 mainPageUrl=url
                 if(returnListUrl!=null&&samePage(returnListUrl,url)){
                     restoringListGeneration=if(restoreReturnContent)pageGeneration else -1L
@@ -738,6 +747,8 @@ class MainActivity : AppCompatActivity() {
                     }else{restoringListGeneration=-1L;returnListUrl=null;returnNavigationAt=0L}
                 }else restoringListGeneration=-1L
                 playbackPageStartedAt = if (isTvMode && isVodPlayUrl(url)) android.os.SystemClock.elapsedRealtime() else 0L
+                if(playbackPageStartedAt>0L && documentStartSupported && messageListenerSupported)
+                    playbackWaitGeneration=pageGeneration
                 backCheckPending = false
                 backCheckToken++
                 injectedGeneration = -1L
@@ -803,9 +814,9 @@ class MainActivity : AppCompatActivity() {
                 if(restoringListGeneration==pageGeneration&&!isTvMode)webView.evaluateJavascript("window.__mtvRestoreListScroll && window.__mtvRestoreListScroll();",null)
                 if(isTvMode){
                     if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
-                    webView.evaluateJavascript("if(window.__mtvFirstPosterPending && window.__mtvRefreshTv)window.__mtvRefreshTv(); window.__mtvTunePosters && window.__mtvTunePosters();",null)
+                    webView.evaluateJavascript("if((window.__mtvFirstPosterPending || document.documentElement.classList.contains('mtv-tv-grid-pending')) && window.__mtvRefreshTv)window.__mtvRefreshTv(); window.__mtvTunePosters && window.__mtvTunePosters();",null)
                 }else refreshPageUi()
-                if (legacyFireTv) revealLegacyFireAfterLayout(url)
+                if (legacyTvWebView) revealLegacyTvAfterLayout(url)
                 // 로딩 도중 뒤늦게 추가되는 메뉴/회차만 한 번 확인합니다.
                 val generation = pageGeneration
                 mainHandler.removeCallbacksAndMessages(null)
@@ -834,11 +845,25 @@ class MainActivity : AppCompatActivity() {
                 }
                 customView = view
                 customViewCallback = callback
-                customViewContainer.addView(view,FrameLayout.LayoutParams(-1,-1))
+                if(legacyTvWebView){
+                    // Native fullscreen must not inherit the old sidebar/content offsets.
+                    customViewContainer.layoutParams=FrameLayout.LayoutParams(-1,-1)
+                    customViewContainer.translationX=0f;customViewContainer.translationY=0f
+                    view.translationX=0f;view.translationY=0f
+                    webView.evaluateJavascript("document.documentElement.classList.add('mtv-legacy-fullscreen-origin');",null)
+                    customViewContainer.addView(view,FrameLayout.LayoutParams(-1,-1,android.view.Gravity.CENTER))
+                    customViewContainer.requestLayout();view.requestLayout()
+                }else customViewContainer.addView(view,FrameLayout.LayoutParams(-1,-1))
                 customViewContainer.bringToFront()
+                playbackWaitBanner?.bringToFront()
                 customViewContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
                 updateChrome(webView.url)
+                if(legacyTvWebView){
+                    // Ensure native controls are completely out of the fullscreen layout.
+                    if(nativeShell&&::chrome.isInitialized)chrome.visibility=View.GONE
+                    rootLayout.requestLayout()
+                }
                 if (isTvMode) {
                     customViewContainer.isFocusableInTouchMode = true
                     if (!view.requestFocus()) customViewContainer.requestFocus()
@@ -862,11 +887,12 @@ class MainActivity : AppCompatActivity() {
                 if (isTvMode) tvSpeedMenuOpen = false
                 fullscreenExitAt=android.os.SystemClock.elapsedRealtime()
                 holdMenuFocus=false
+                if(legacyTvWebView&&nativeShell&&::chrome.isInitialized)chrome.visibility=View.VISIBLE
                 webView.visibility = View.VISIBLE
                 showSystemBars()
                 isImmersionMode = false
                 updateChrome(webView.url)
-                webView.evaluateJavascript("document.documentElement.classList.remove('mtv-phone-immersive'); document.querySelectorAll('.mtv-immersive-player').forEach(function(e){e.classList.remove('mtv-immersive-player');}); window.__mtvSetOuterFullscreen && window.__mtvSetOuterFullscreen(false);", null)
+                webView.evaluateJavascript("document.documentElement.classList.remove('mtv-phone-immersive','mtv-legacy-fullscreen-origin'); document.querySelectorAll('.mtv-immersive-player').forEach(function(e){e.classList.remove('mtv-immersive-player');}); window.__mtvSetOuterFullscreen && window.__mtvSetOuterFullscreen(false);", null)
                 if (isTvMode) {
                     webView.requestFocus()
                     restoreTvFocus()
@@ -897,37 +923,120 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Only old Fire TV with no document-start support can expose unstyled site
-    // chrome before the fallback JS has been evaluated. Never block indefinitely.
-    private fun beginLegacyFireMask() {
-        if (!legacyFireTv || documentStartSupported || appStopped || isDestroyed) return
-        legacyFireHandler.removeCallbacksAndMessages(null)
+    // Old TV WebViews may expose unstyled site chrome before fallback JS has run.
+    // Keep the cover bounded and release only after the actual TV layout is ready.
+    private fun beginLegacyTvMask() {
+        if (!legacyTvWebView || appStopped || isDestroyed) return
+        legacyTvHandler.removeCallbacksAndMessages(null)
         val generation = pageGeneration
-        legacyFireMaskGeneration = generation
+        legacyTvMaskGeneration = generation
+        legacyTvProbePending=false
         webView.alpha = 0f
-        legacyFireHandler.postDelayed({ finishLegacyFireMask(generation) }, 3000L)
+        legacyTvHandler.postDelayed({ finishLegacyTvMask(generation) }, 7000L)
     }
 
-    private fun finishLegacyFireMask(generation: Long) {
-        if (legacyFireMaskGeneration != generation || generation < 0L) return
-        legacyFireMaskGeneration = -1L
-        legacyFireHandler.removeCallbacksAndMessages(null)
+    private fun finishLegacyTvMask(generation: Long) {
+        if (legacyTvMaskGeneration != generation || generation < 0L) return
+        legacyTvMaskGeneration = -1L
+        legacyTvProbePending=false
+        legacyTvHandler.removeCallbacksAndMessages(null)
         if (::webView.isInitialized && !isDestroyed) webView.alpha = 1f
     }
 
-    private fun revealLegacyFireAfterLayout(url: String?) {
-        val generation = legacyFireMaskGeneration
-        if (generation < 0L || generation != pageGeneration || url != webView.url) return
+    private fun revealLegacyTvAfterLayout(url: String?) {
+        val generation = legacyTvMaskGeneration
+        if (generation < 0L || generation != pageGeneration || url != webView.url || legacyTvProbePending) return
+        legacyTvProbePending=true
         // Queue after existing UI scripts; reveal only once cleanup and layout run.
         webView.evaluateJavascript(
-            "!!document.getElementById('mtv-clean-style') && !!document.getElementById('mtv-early-style') && (document.documentElement.classList.contains('mtv-tv-layout') || document.documentElement.classList.contains('mtv-tv-header-fallback'))"
+            "!!document.getElementById('mtv-clean-style') && !!document.getElementById('mtv-early-style') && window.__mtvTvUiReady===true"
         ) { ready ->
-            if (ready == "true" && generation == pageGeneration && generation == legacyFireMaskGeneration &&
+            if (ready == "true" && generation == pageGeneration && generation == legacyTvMaskGeneration &&
                 url == webView.url && !isDestroyed && !appStopped) {
                 // Wait one short rendering opportunity; the independent timeout still wins.
-                legacyFireHandler.postDelayed({ finishLegacyFireMask(generation) }, 80L)
+                legacyTvHandler.postDelayed({ finishLegacyTvMask(generation) }, 80L)
+            }else if(generation==pageGeneration && generation==legacyTvMaskGeneration && !isDestroyed && !appStopped){
+                legacyTvHandler.postDelayed({
+                    if(generation==legacyTvMaskGeneration){legacyTvProbePending=false;revealLegacyTvAfterLayout(url)}
+                }, 500L)
             }
         }
+    }
+
+    // TV-only delayed connection UI. A verified player bridge is required: without it,
+    // an old external iframe may already be playing and cannot report its state.
+    private fun clearTvPlaybackWait() {
+        playbackWaitGeneration=-1L
+        playbackWaitScheduled=false
+        playbackWaitHandler.removeCallbacksAndMessages(null)
+        playbackWaitBanner?.let{(it.parent as? ViewGroup)?.removeView(it)}
+        playbackWaitBanner=null
+        val dialog=playbackWaitDialog
+        playbackWaitDialog=null
+        dialog?.dismiss()
+    }
+
+    private fun validTvPlaybackWait(generation:Long):Boolean =
+        isTvMode && !isDestroyed && !appStopped && playbackWaitGeneration==generation &&
+            pageGeneration==generation && isVodPlayUrl(webView.url) && samePage(mainPageUrl,webView.url)
+
+    private fun noteTvPlaybackStage(stage:String) {
+        if(stage=="playing"){tvPlayerBridgeReady=true;clearTvPlaybackWait();return}
+        tvPlayerBridgeReady=true
+        val generation=playbackWaitGeneration
+        if(generation<0L||!validTvPlaybackWait(generation)||playbackWaitScheduled)return
+        playbackWaitScheduled=true
+        val elapsed=(android.os.SystemClock.elapsedRealtime()-playbackPageStartedAt).coerceAtLeast(0L)
+        playbackWaitHandler.postDelayed({
+            if(validTvPlaybackWait(generation)){
+                val banner=android.widget.TextView(this).apply{
+                    text="영상 연결 중…";textSize=17f;setTextColor(Color.WHITE)
+                    setBackgroundColor(0xe6222222.toInt());setPadding(dp(18),dp(10),dp(18),dp(10))
+                    isFocusable=false;isClickable=false
+                }
+                playbackWaitBanner=banner
+                rootLayout.addView(banner,FrameLayout.LayoutParams(-2,-2,android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL).apply{bottomMargin=dp(28)})
+                banner.bringToFront()
+            }
+        },(10000L-elapsed).coerceAtLeast(0L))
+        playbackWaitHandler.postDelayed({
+            if(validTvPlaybackWait(generation))showTvPlaybackWait(generation)
+        },(20000L-elapsed).coerceAtLeast(0L))
+    }
+
+    private fun showTvPlaybackWait(generation:Long) {
+        if(!validTvPlaybackWait(generation))return
+        playbackWaitBanner?.let{(it.parent as? ViewGroup)?.removeView(it)}
+        playbackWaitBanner=null
+        val url=webView.url ?: return
+        // Do not cover another native action dialog or interrupt remote speed selection.
+        if(settingsDialog?.isShowing==true||watchHistoryDialog?.isShowing==true||
+            tvSearchDialog?.isShowing==true||tvSpeedMenuOpen){clearTvPlaybackWait();return}
+        val dialog=AlertDialog.Builder(this).setTitle("영상 연결 지연")
+            .setMessage("영상 연결이 20초 이상 지연되고 있습니다.")
+            .setPositiveButton("다시 시도"){_,_->
+                if(validTvPlaybackWait(generation)&&samePage(url,webView.url)){
+                    clearTvPlaybackWait()
+                    if(customView!=null)playerChromeClient.onHideCustomView()
+                    else if(isImmersionMode)toggleImmersionMode()
+                    // Reload only the current episode. No automatic retry or history hop.
+                    webView.reload()
+                }
+            }.setNegativeButton("계속 기다리기"){_,_->clearTvPlaybackWait()}
+            .create()
+        dialog.setOnCancelListener {
+            if(validTvPlaybackWait(generation)){
+                clearTvPlaybackWait()
+                if(customView!=null)playerChromeClient.onHideCustomView()
+                else if(isImmersionMode)toggleImmersionMode()
+                fullscreenExitAt=0L // Explicit cancellation, not a second hardware Back.
+                navigateBack()
+            }
+        }
+        dialog.setOnDismissListener{if(playbackWaitDialog===dialog)playbackWaitDialog=null}
+        playbackWaitDialog=dialog
+        dialog.show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)?.requestFocus()
     }
 
     private fun installPageUi(url: String?) {
@@ -944,7 +1053,7 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus="+holdMenuFocus+"; window.__mtvReturningToList="+(restoringListGeneration==pageGeneration)+";",null)
         if(isTablet)webView.evaluateJavascript("window.__mtvTabletSide="+sideLayout+";",null)
         if (sideLayout) webView.evaluateJavascript(tvUiScript(), null)
-        if (legacyFireTv) revealLegacyFireAfterLayout(url)
+        if (legacyTvWebView) revealLegacyTvAfterLayout(url)
         if(restoringListGeneration==pageGeneration&&!isTvMode)webView.evaluateJavascript("window.__mtvRestoreListScroll && window.__mtvRestoreListScroll();",null)
     }
 
@@ -986,7 +1095,7 @@ class MainActivity : AppCompatActivity() {
             if (isTvMode) tvSpeedMenuOpen = false
             webView.evaluateJavascript("""
                 (function() {
-                    document.documentElement.classList.remove('mtv-phone-immersive');
+                    document.documentElement.classList.remove('mtv-phone-immersive','mtv-legacy-fullscreen-origin');
                     document.querySelectorAll('.mtv-immersive-player').forEach(function(el) {
                         el.classList.remove('mtv-immersive-player');
                     });
@@ -1011,6 +1120,7 @@ class MainActivity : AppCompatActivity() {
                 var box = target.closest('.ewave-player__video') || target;
                 box.classList.add('mtv-immersive-player');
                 document.documentElement.classList.add('mtv-phone-immersive');
+                if($legacyTvWebView)document.documentElement.classList.add('mtv-legacy-fullscreen-origin');
                 if (window.__mtvSetOuterFullscreen) window.__mtvSetOuterFullscreen(true);
                 return true;
             })();
@@ -1029,12 +1139,9 @@ class MainActivity : AppCompatActivity() {
     // 일반 evaluateJavascript는 최상위 문서에만 실행되므로 외부 플레이어에는 닿지 않습니다.
     private fun setupPlayback() {
         documentStartSupported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-        // Fire OS 6 is Android 7.1. Feature checks, not Android version alone, decide
-        // whether the existing origin-scoped player bridge can be used.
-        val fireTv = isTvMode && (packageManager.hasSystemFeature("amazon.hardware.fire_tv") ||
-            Build.MANUFACTURER.equals("Amazon", ignoreCase = true))
-        legacyFireTv = fireTv && (Build.VERSION.SDK_INT < 28 || !documentStartSupported)
         messageListenerSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        // Isolate old TV WebViews by actual features and OS, not device brand.
+        legacyTvWebView = isTvMode && (Build.VERSION.SDK_INT < 28 || !documentStartSupported || !messageListenerSupported)
         nativeShell = messageListenerSupported
         if(!nativeShell)sideLayout=isTvMode
 
@@ -1088,6 +1195,14 @@ class MainActivity : AppCompatActivity() {
                 if (!isVodPlayUrl(webView.url)) return@addWebMessageListener
                 if (isTvMode && metric.matches(Regex("tv-player-(ready|play-request|playing|loadedmetadata|loadeddata|canplay|waiting|stalled|leave):[0-9]{1,6}"))) {
                     if (playbackPageStartedAt > 0L) logTvPerf(metric + ", page elapsed=" + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
+                    return@addWebMessageListener
+                }
+                if(isTvMode&&rawMessage.startsWith("tv-playback-state:")){
+                    val state=try{JSONObject(rawMessage.removePrefix("tv-playback-state:").take(8192))}catch(_:Exception){null}
+                    val stage=state?.optString("stage").orEmpty()
+                    val from=state?.optString("url").orEmpty()
+                    if(stage in listOf("ready","play-request","playing","loadedmetadata","loadeddata","canplay","waiting","stalled")&&
+                        samePage(from,mainPageUrl)&&samePage(from,webView.url))noteTvPlaybackStage(stage)
                     return@addWebMessageListener
                 }
                 when (message.data) {
@@ -1447,7 +1562,7 @@ class MainActivity : AppCompatActivity() {
     private fun commonEarlyStyleScript(): String = """
         (function(){
             if (window !== window.top || location.origin !== 'https://meetgo20.top') return;
-            var tv=$isTvMode, native=$nativeShell, tablet=$isTablet;
+            var tv=$isTvMode, native=$nativeShell, tablet=$isTablet, legacy=$legacyTvWebView;
             function install(){
                 var root=document.documentElement;
                 if (!root) return false;
@@ -1457,7 +1572,7 @@ class MainActivity : AppCompatActivity() {
                 root.classList.add('mtv-poster-boot');
                 if(native)root.classList.add('mtv-native-chrome');
                 if(tablet)root.classList.add('mtv-tablet');
-                if(tv)root.classList.add('mtv-tv-grid-pending');
+                if(tv)root.classList.add('mtv-tv-grid-pending','mtv-tv-five-cols');
                 s.textContent=`
                     html .ewave-header__logo{display:none!important}
                     html .ewave-vodlist__thumb{background-color:#181818!important}
@@ -1494,14 +1609,46 @@ class MainActivity : AppCompatActivity() {
                     html.mtv-tv-grid-pending:not(.mtv-tv-header-fallback) body > .container,
                     html.mtv-tv-grid-pending:not(.mtv-tv-header-fallback) .ewave-vodlist,
                     html.mtv-tv-grid-pending:not(.mtv-tv-header-fallback) .tab-content.ewave-pannel_bd {
-                        visibility:hidden!important
+                        opacity:0!important;pointer-events:none!important
                     }
                 `;
+                if(tv)s.textContent+=`
+                    @supports selector(:has(*)){
+                        html.mtv-tv-five-cols ul.ewave-vodlist:not(.ewave-vodlist__text):not(.ewave-vodlist__media):has(>li .ewave-vodlist__thumb),
+                        html.mtv-tv-five-cols .tab-content.ewave-pannel_bd:has(>li .ewave-vodlist__thumb){
+                            display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;
+                            grid-auto-flow:row!important;align-items:start!important;gap:clamp(12px,1.6vw,24px)!important;
+                            box-sizing:border-box!important;margin:0!important;width:100%!important;
+                            padding:6px clamp(10px,1.3vw,24px)!important;
+                        }
+                        html.mtv-tv-five-cols ul.ewave-vodlist:not(.ewave-vodlist__text):not(.ewave-vodlist__media):has(>li .ewave-vodlist__thumb)>li,
+                        html.mtv-tv-five-cols .tab-content.ewave-pannel_bd:has(>li .ewave-vodlist__thumb)>li{
+                            float:none!important;clear:none!important;width:auto!important;min-width:0!important;max-width:none!important;
+                            margin:0!important;padding:0!important;grid-column:auto!important;
+                        }
+                        html.mtv-tv-five-cols ul.ewave-vodlist:not(.ewave-vodlist__text):not(.ewave-vodlist__media):has(>li .ewave-vodlist__thumb)::before,
+                        html.mtv-tv-five-cols ul.ewave-vodlist:not(.ewave-vodlist__text):not(.ewave-vodlist__media):has(>li .ewave-vodlist__thumb)::after,
+                        html.mtv-tv-five-cols .tab-content.ewave-pannel_bd:has(>li .ewave-vodlist__thumb)::before,
+                        html.mtv-tv-five-cols .tab-content.ewave-pannel_bd:has(>li .ewave-vodlist__thumb)::after{content:none!important;display:none!important}
+                    }
+                `;
+                if(legacy)s.textContent+=`
+                    html iframe#buffer[src*="/ad/"], html iframe[src*="/ad/index.html"]{display:none!important}
+                    html.mtv-legacy-fullscreen-origin,html.mtv-legacy-fullscreen-origin body{
+                        margin:0!important;padding:0!important;width:100%!important;max-width:none!important;overflow:hidden!important
+                    }
+                    html.mtv-legacy-fullscreen-origin .mtv-tv-sidebar,
+                    html.mtv-legacy-fullscreen-origin .mtv-tv-actions{display:none!important}
+                `;
                 (document.head||root).appendChild(s);
-                // DOM 설치 실패 시의 제한적인 안전장치. 이미지 다운로드 완료를 기다리지 않습니다.
-                setTimeout(function(){root.classList.remove('mtv-poster-boot');root.classList.remove('mtv-tv-grid-pending');
-                    if(tv&&!root.classList.contains('mtv-tv-layout'))root.classList.add('mtv-tv-header-fallback');
-                },4000);
+                // Poster loading fallback and TV grid fallback are separate: a late
+                // image does not delay the grid, and a missing DOM cannot hide forever.
+                setTimeout(function(){root.classList.remove('mtv-poster-boot');},4000);
+                if(tv)setTimeout(function(){
+                    root.classList.remove('mtv-tv-grid-pending');
+                    if(!window.__mtvTvUiReady&&window.__mtvRefreshTv)window.__mtvRefreshTv();
+                    if(!root.classList.contains('mtv-tv-layout'))root.classList.add('mtv-tv-header-fallback');
+                },7000);
                 return true;
             }
             if(!install()){
@@ -1575,6 +1722,9 @@ class MainActivity : AppCompatActivity() {
             function notifyNative(value) {
                 if (window.MtvMenu) window.MtvMenu.postMessage(value);
             }
+            function notifyPlaybackState(stage){
+                if(mtvTvBridge)notifyNative('tv-playback-state:'+JSON.stringify({stage:stage,url:location.href}));
+            }
             function requestFallback() {
                 if (!outer || hadNative || fallbackRequested) return;
                 fallbackRequested = true;
@@ -1611,7 +1761,10 @@ class MainActivity : AppCompatActivity() {
                 var frame = findFrame();
                 if (!frame || event.origin !== 'https://xiaoca.top' || event.source !== frame.contentWindow ||
                     !event.data || typeof event.data !== 'object') return;
-                if (event.data.mtv === 'media-playing' && window.__mtvRecordPlaying) window.__mtvRecordPlaying();
+                if (event.data.mtv === 'media-playing'){
+                    if(window.__mtvRecordPlaying)window.__mtvRecordPlaying();
+                    notifyPlaybackState('playing');
+                }
                 if (!mtvTvBridge && event.data.mtv === 'inline-scroll' && !outer &&
                     !document.fullscreenElement && !document.webkitFullscreenElement) {
                     var delta=event.data.value;
@@ -1620,14 +1773,20 @@ class MainActivity : AppCompatActivity() {
                 if (!mtvTvBridge && event.data.mtv === 'touch-fullscreen' && !outer && !document.fullscreenElement && !document.webkitFullscreenElement && window.MtvMenu)
                     notifyNative('touch-fullscreen');
                 if (event.data.mtv === 'player-ready') {
+                    window.__mtvPlayerBridgeReady=true;
                     post('outer-fullscreen', outer);
-                    if(mtvTvBridge)notifyNative('tv-player-ready:0');
+                    if(mtvTvBridge){
+                        notifyNative('tv-player-ready:0');notifyPlaybackState('ready');
+                        if($legacyTvWebView&&window.__mtvRefreshTv)window.__mtvRefreshTv();
+                    }
                 }
                 if(mtvTvBridge&&event.data.mtv==='tv-perf'&&event.data.value&&
                     ['play-request','playing','loadedmetadata','loadeddata','canplay','waiting','stalled','leave'].indexOf(event.data.value.stage)!==-1){
                     var elapsed=Number(event.data.value.elapsed);
-                    if(Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=999999)
+                    if(Number.isFinite(elapsed)&&elapsed>=0&&elapsed<=999999){
                         notifyNative('tv-player-'+event.data.value.stage+':'+Math.floor(elapsed));
+                        if(event.data.value.stage!=='leave')notifyPlaybackState(event.data.value.stage);
+                    }
                 }
                 if (mtvTvBridge && outer && event.data.mtv === 'tv-speed-menu') {
                     notifyNative(event.data.value === true ? 'tv-speed-open' : 'tv-speed-closed');
@@ -1704,7 +1863,7 @@ class MainActivity : AppCompatActivity() {
             // 플레이어 자체 전체화면은 사이트 원래 클릭 동작을 유지합니다.
             var mtvOuter = false;
             var mtvTv = $isTvMode, mtvTablet = $isTablet, mtvNative = $nativeShell;
-            var autoplayWindowMs = $legacyFireTv ? 40000 : 25000;
+            var autoplayWindowMs = $legacyTvWebView ? 40000 : 25000;
             var tvOsd = null, osdMode = '', hideTimer = null, seekTimer = null, seekTarget = null;
             var speedIndex = 1, speeds = [0.75,1,1.25,1.5,1.75,2], tvVideo = null;
             function clock(seconds) {
@@ -2137,7 +2296,13 @@ class MainActivity : AppCompatActivity() {
                     stop(); return;
                 }
                 if (!v || !hasSource(v)) return;
-                if (!v.paused && !v.ended) { stop(); return; }
+                if (!v.paused && !v.ended) {
+                    if(mtvTv&&!reportedPlaying&&v.currentTime>0&&v.readyState>=2){
+                        reportedPlaying=true;tvPerf('playing');
+                        window.parent.postMessage({mtv:'media-playing'},'https://meetgo20.top');
+                    }
+                    stop(); return;
+                }
                 if (v.ended || attempts >= 3) { stop(); return; }
                 if (Date.now() - lastAttempt < 1200) return;
                 // 소스가 지정된 뒤 요청합니다. preload=none인 플레이어의 경우 play()가 로딩을 시작합니다.
@@ -2962,8 +3127,9 @@ class MainActivity : AppCompatActivity() {
             if (window.__mtvRefreshTv) { window.__mtvRefreshTv(); return; }
             var root = document.documentElement;
             root.classList.add('mtv-tv-mode');
+            if($isTvMode)root.classList.add('mtv-tv-five-cols');
             var playPage = location.pathname.indexOf('/vod/play/') !== -1;
-            var playerBridgeAvailable = $documentStartSupported, nativeChrome=$nativeShell, remote=$isTvMode;
+            var playerBridgeAvailable = $documentStartSupported, nativeChrome=$nativeShell, remote=$isTvMode, legacy=$legacyTvWebView;
             var detailPage = location.pathname.indexOf('/vod/detail/') !== -1;
             var searchPage = location.pathname.indexOf('/vod/search') !== -1;
             var isBackNavigation=!!window.__mtvReturningToList;
@@ -3151,6 +3317,11 @@ class MainActivity : AppCompatActivity() {
                     position:fixed !important; inset:0 !important; width:100vw !important; max-width:none !important;
                     height:100vh !important; padding:0 !important; aspect-ratio:auto !important; z-index:2147483647 !important;
                 }
+                html.mtv-legacy-fullscreen-origin .mtv-immersive-player {
+                    position:fixed!important;top:0!important;left:0!important;right:0!important;bottom:0!important;
+                    margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;
+                }
+                html.mtv-legacy-fullscreen-origin .mtv-tv-video-frame {margin:0!important;object-fit:contain!important;}
                 html.mtv-tv-layout .mtv-tv-poster-grid {
                     display:grid !important; grid-template-columns:repeat(5,minmax(0,1fr)) !important;
                     box-sizing:border-box !important;
@@ -3166,8 +3337,9 @@ class MainActivity : AppCompatActivity() {
                 html.mtv-tv-layout .mtv-tv-poster-grid .ewave-vodlist__detail .title {
                     overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
                 }
-                @media (max-width:750px) {html.mtv-tv-layout .mtv-tv-poster-grid {grid-template-columns:repeat(4,minmax(0,1fr)) !important;gap:10px !important;}}
-                @media (max-width:560px) {html.mtv-tv-layout .mtv-tv-poster-grid {grid-template-columns:repeat(3,minmax(0,1fr)) !important;}}
+                @media (max-width:750px) {html.mtv-tv-layout:not(.mtv-tv-five-cols) .mtv-tv-poster-grid {grid-template-columns:repeat(4,minmax(0,1fr)) !important;gap:10px !important;}}
+                @media (max-width:560px) {html.mtv-tv-layout:not(.mtv-tv-five-cols) .mtv-tv-poster-grid {grid-template-columns:repeat(3,minmax(0,1fr)) !important;}}
+                html.mtv-tv-layout.mtv-tv-five-cols .mtv-tv-poster-grid {grid-template-columns:repeat(5,minmax(0,1fr)) !important;grid-auto-flow:row !important;align-items:start !important;}
                 html.mtv-tv-layout .mtv-tv-poster-grid .ewave-vodlist__box {max-width:100% !important;}
                 html.mtv-tv-layout .mtv-tv-search-row {scroll-margin:12px;}
                 html.mtv-tv-layout .mtv-tv-search-row a[data-mtv-kind="search-detail"] {
@@ -3618,7 +3790,11 @@ class MainActivity : AppCompatActivity() {
                     while (p && p !== box && box.contains(p)) {p.classList.add('mtv-tv-video-wrapper');p=p.parentElement;}
                 }
                 // iframe은 원래 위치를 유지합니다. DOM 이동에 따른 영상 재시작을 방지합니다.
-                if (frame.tagName === 'IFRAME' && playerBridgeAvailable) frame.tabIndex = -1;
+                var bridge=playerBridgeAvailable&&(!legacy||window.__mtvPlayerBridgeReady===true);
+                if (frame.tagName === 'IFRAME' && bridge) {
+                    frame.tabIndex = -1;
+                    if(legacy){frame.classList.remove('mtv-tv-focus-target');delete frame.dataset.mtvKind;}
+                }
                 else if (frame.tagName === 'IFRAME') target(frame,'player');
                 if (!actions) {
                     actions = document.createElement('div');
@@ -3629,18 +3805,32 @@ class MainActivity : AppCompatActivity() {
                     toggle.textContent = '재생 / 일시정지';
                     toggle.onclick = function() {if (window.__mtvTogglePlayback) window.__mtvTogglePlayback();};
                     target(toggle,'player');
-                    if (playerBridgeAvailable || frame.tagName === 'VIDEO') actions.appendChild(toggle);
+                    if (bridge || frame.tagName === 'VIDEO') actions.appendChild(toggle);
+                    else if(legacy){
+                        // A real click transfers focus to the original iframe; the
+                        // site's keyboard support determines what happens next.
+                        toggle.id='mtv-tv-player-control';toggle.textContent='플레이어 조작';
+                        toggle.onclick=function(){var actual=window.__mtvFindPlayer&&window.__mtvFindPlayer();if(actual)actual.focus();};
+                        actions.appendChild(toggle);
+                    }
                     var full = document.createElement('button');
                     full.id = 'mtv-tv-fullscreen';
                     full.type = 'button';
                     full.textContent = '전체화면';
                     full.onclick = function() {
                         // TV 전용 전체화면은 동일 WebView에서 CSS로 확장하여 D-pad의 일관된 경로를 보장합니다.
-                        if(remote&&playerBridgeAvailable && window.MtvMenu)window.MtvMenu.postMessage('tv-fullscreen');
+                        if(remote&&playerBridgeAvailable&&(!legacy||window.__mtvPlayerBridgeReady===true) && window.MtvMenu)window.MtvMenu.postMessage('tv-fullscreen');
                         else if(window.__mtvOpenFullscreen)window.__mtvOpenFullscreen();
                     };
                     target(full,'player');
                     actions.appendChild(full);
+                }
+                if(legacy&&bridge){
+                    var control=actions.querySelector('#mtv-tv-player-control');
+                    if(control){
+                        control.id='mtv-tv-toggle-play';control.textContent='재생 / 일시정지';
+                        control.onclick=function(){if(window.__mtvTogglePlayback)window.__mtvTogglePlayback();};
+                    }
                 }
                 if (actions.nextElementSibling !== box && box.parentElement) box.parentElement.insertBefore(actions,box);
             }
@@ -3706,18 +3896,20 @@ class MainActivity : AppCompatActivity() {
                 // 홈 최신업데이트는 DIV.tab-content.ewave-pannel_bd이며 직접 LI 카드로 구성됩니다.
                 // 일반 UL과 해당 DIV를 모두 정규화하되 다른 종류의 목록에는 그리드를 적용하지 않습니다.
                 function applyPosterGrid(list,cells){
-                    if(cells.size<2)return;
+                    if(cells.size<(remote?1:2))return;
                     var children=Array.from(list.children);
-                    // 실제 카드 외의 보이는 콘텐츠를 섞어 배치하지 않습니다. 빈 clearfix만 무시합니다.
                     var extras=children.filter(function(el){return !cells.has(el);});
-                    if(extras.some(function(el){return !el.hidden&&getComputedStyle(el).display!=='none'&&
-                        !(el.matches('.clearfix,.clear')&&!el.textContent.trim()&&!el.querySelector('a,button,input,img,video,iframe'));}))return;
+                    function emptyPlaceholder(el){
+                        return (el.matches('.clearfix,.clear')||(remote&&el.matches('li,div')&&el.children.length===0))&&
+                            !el.textContent.trim()&&!el.querySelector('a,button,input,img,video,iframe');
+                    }
+                    // Do not turn an unrelated mixed-content list into a poster grid.
+                    if(extras.some(function(el){return !el.hidden&&getComputedStyle(el).display!=='none'&&!emptyPlaceholder(el);}))return;
                     if(Array.from(cells).some(function(el){return el.querySelectorAll(posterSelector).length!==1;}))return;
                     list.classList.add('mtv-tv-poster-grid');
                     cells.forEach(function(el){el.classList.add('mtv-tv-grid-item');});
                     extras.forEach(function(el){
-                        if(el.matches('.clearfix,.clear')&&!el.textContent.trim()&&!el.querySelector('a,button,input,img,video,iframe'))
-                            el.style.setProperty('display','none','important');
+                        if(emptyPlaceholder(el))el.style.setProperty('display','none','important');
                     });
                 }
                 document.querySelectorAll('ul.ewave-vodlist,ul.tab-content.ewave-pannel_bd,div.tab-content.ewave-pannel_bd').forEach(function(list) {
@@ -3738,6 +3930,16 @@ class MainActivity : AppCompatActivity() {
                 });
                 focusTargets=Array.from(document.querySelectorAll('.mtv-tv-focus-target'));
                 visibleTargets=null;
+                // Ready only after poster grid classes are assigned, not merely after
+                // the sidebar class appears. Empty/search/detail pages can finish normally.
+                var pendingGrid=false;
+                if(remote&&!searchPage&&!detailPage&&!playPage)
+                    cardGroups.forEach(function(cells,group){
+                        var known=group.matches('ul.ewave-vodlist,.tab-content.ewave-pannel_bd');
+                        if((known||cells.size>1)&&group.getBoundingClientRect().width>0&&
+                            getComputedStyle(group).display!=='none'&&!group.classList.contains('mtv-tv-poster-grid'))pendingGrid=true;
+                    });
+                return !pendingGrid && (cardGroups.size>0||searchPage||detailPage||playPage||document.readyState==='complete');
             }
             function candidates() {
                 // DOM 재구성/리사이즈 시 무효화. 입력마다 모든 카드의 크기/스타일을 다시 읽지 않습니다.
@@ -3812,7 +4014,8 @@ class MainActivity : AppCompatActivity() {
                 // 페이지 최초 진입 시 사이트/브라우저가 먼저 만든 포커스보다 명시적 목표를 우선.
                 var next=null;
                 if(playPage){
-                    next=all.find(function(el){return el.id==='mtv-tv-fullscreen';});
+                    next=legacy?all.find(function(el){return el.id==='mtv-tv-player-control';}):null;
+                    next=next||all.find(function(el){return el.id==='mtv-tv-fullscreen';});
                     if(!next)return false;
                 }else if(detailPage){
                     next=newestEpisode(all);
@@ -4026,16 +4229,20 @@ class MainActivity : AppCompatActivity() {
                 try {
                     setupNav();
                     if (!root.classList.contains('mtv-tv-layout')) {
-                        if(document.readyState==='complete')root.classList.remove('mtv-tv-grid-pending');
+                        if(document.readyState==='complete'&&root.classList.contains('mtv-tv-header-fallback')){
+                            root.classList.remove('mtv-tv-grid-pending');window.__mtvTvUiReady=true;
+                        }
                         return;
                     }
-                    root.classList.remove('mtv-tv-grid-pending');
                     setupPlayer();
                     setupEpisodes();
-                    setupFocusTargets();
+                    var gridReady=setupFocusTargets();
+                    if(gridReady){root.classList.remove('mtv-tv-grid-pending');window.__mtvTvUiReady=true;}
                     visibleTargets=null;
-                    if(remote&&!window.__mtvNativeMenuHoldingFocus&&window.__mtvFirstPosterPending)focusFirstPoster();
-                    else if (remote && !window.__mtvNativeMenuHoldingFocus && !initialFocus) initialFocus=restoreFocus(true);
+                    if(!root.classList.contains('mtv-tv-grid-pending')){
+                        if(remote&&!window.__mtvNativeMenuHoldingFocus&&window.__mtvFirstPosterPending)focusFirstPoster();
+                        else if (remote && !window.__mtvNativeMenuHoldingFocus && !initialFocus) initialFocus=restoreFocus(true);
+                    }
                 } finally {
                     if(remote&&window.MtvMenu&&Date.now()-refreshAt>=100)window.MtvMenu.postMessage("tv-layout-ms:"+Math.min(999999,Date.now()-refreshAt));
                     // DOM 직접 추가 및 실제 목록/헤더 변경만 감시하고 반복적인 player UI 갱신은 제외합니다.
@@ -4309,6 +4516,7 @@ class MainActivity : AppCompatActivity() {
             if(fromPlayback)sampleTvMemory("before-back")
         }
         if(fromPlayback){
+            clearTvPlaybackWait()
             // Stop current playback and navigate main frame in the same Back operation.
             webView.evaluateJavascript("window.__mtvLeavePlayer ? window.__mtvLeavePlayer() : (window.__mtvPauseMedia && window.__mtvPauseMedia());",null)
         }
@@ -4416,7 +4624,8 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         if (isTvMode && tvSpeedMenuOpen && tvFullscreenActive()) sendTvPlaybackKey("back")
         appStopped = true
-        finishLegacyFireMask(legacyFireMaskGeneration)
+        clearTvPlaybackWait()
+        finishLegacyTvMask(legacyTvMaskGeneration)
         firstPosterDestination=null
         updater.onStop()
         historyReturnHandler.removeCallbacksAndMessages(null)
@@ -4452,7 +4661,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
-        legacyFireHandler.removeCallbacksAndMessages(null)
+        clearTvPlaybackWait()
+        legacyTvHandler.removeCallbacksAndMessages(null)
         updater.close()
         historyReturnHandler.removeCallbacksAndMessages(null)
         chromeHandler.removeCallbacksAndMessages(null)
@@ -4478,7 +4688,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (tvFullscreenActive() && documentStartSupported) {
+        if (tvFullscreenActive() && documentStartSupported && (!legacyTvWebView||tvPlayerBridgeReady)) {
             val key = when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "center"
                 KeyEvent.KEYCODE_DPAD_LEFT -> "left"
@@ -4513,7 +4723,7 @@ class MainActivity : AppCompatActivity() {
                     triggerFullscreenFromButton()
                     return true
                 }
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> if (isVodPlayUrl(webView.url)) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> if (isVodPlayUrl(webView.url) && (!legacyTvWebView||tvPlayerBridgeReady)) {
                     webView.evaluateJavascript("window.__mtvTogglePlayback && window.__mtvTogglePlayback();", null)
                     return true
                 }
