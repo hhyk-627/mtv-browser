@@ -481,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.31"}catch(_:Exception){"1.0.31"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.32"}catch(_:Exception){"1.0.32"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -913,7 +913,7 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript("document.documentElement.classList.remove('mtv-phone-immersive','mtv-legacy-fullscreen-origin'); document.querySelectorAll('.mtv-immersive-player').forEach(function(e){e.classList.remove('mtv-immersive-player');}); window.__mtvSetOuterFullscreen && window.__mtvSetOuterFullscreen(false);", null)
                 if (isTvMode) {
                     webView.requestFocus()
-                    restoreTvFocus()
+                    restoreTvFocus(preferFullscreen = true)
                 }
                 if (!isTvMode && !isTablet) {
                     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1196,9 +1196,12 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent(), null)
     }
 
-    private fun restoreTvFocus() {
+    private fun restoreTvFocus(preferFullscreen: Boolean = false) {
         if (isTvMode && !isDestroyed && !(nativeShell&&holdMenuFocus)) {
-            webView.evaluateJavascript("window.__mtvNativeMenuHoldingFocus=false; window.__mtvRestoreTvFocus && window.__mtvRestoreTvFocus();", null)
+            val script = if (preferFullscreen && isVodPlayUrl(webView.url))
+                "window.__mtvNativeMenuHoldingFocus=false; if(window.__mtvFocusPlaybackFullscreen){window.__mtvFocusPlaybackFullscreen();}else if(window.__mtvRestoreTvFocus){window.__mtvRestoreTvFocus();}"
+            else "window.__mtvNativeMenuHoldingFocus=false; window.__mtvRestoreTvFocus && window.__mtvRestoreTvFocus();"
+            webView.evaluateJavascript(script, null)
         }
     }
 
@@ -1234,7 +1237,7 @@ class MainActivity : AppCompatActivity() {
             syncTabletPlaybackLayout()
             webView.evaluateJavascript("window.__mtvTunePosters && window.__mtvTunePosters();",null)
             if(isTvMode)webView.requestFocus()
-            restoreTvFocus()
+            restoreTvFocus(preferFullscreen = true)
             return
         }
         if (!isVodPlayUrl(webView.url) || customView != null || immersionRequestPending) return
@@ -3264,6 +3267,7 @@ class MainActivity : AppCompatActivity() {
             if($isTvMode)root.classList.add('mtv-tv-five-cols');
             var playPage = location.pathname.indexOf('/vod/play/') !== -1;
             var playerBridgeAvailable = $documentStartSupported, nativeChrome=$nativeShell, remote=$isTvMode, legacy=$legacyTvWebView;
+            if(remote&&playPage)root.classList.add('mtv-tv-play-page');
             var detailPage = location.pathname.indexOf('/vod/detail/') !== -1;
             var searchPage = location.pathname.indexOf('/vod/search') !== -1;
             var isBackNavigation=!!window.__mtvReturningToList;
@@ -3404,6 +3408,18 @@ class MainActivity : AppCompatActivity() {
                         padding:0 !important; aspect-ratio:16/9 !important; margin:0 auto !important;
                     }
                 }
+                /* Only actual TV playback pages: reserve an entire episode row using
+                   measured CSS pixels; explicit dimensions also work before aspect-ratio support. */
+                html.mtv-tv-layout.mtv-tv-play-page:not(.mtv-phone-immersive):not(.mtv-legacy-fullscreen-origin) .mtv-tv-video-box.mtv-tv-fit-player {
+                    width:var(--mtv-fit-width) !important; max-width:100% !important;
+                    height:var(--mtv-fit-height) !important; padding:0 !important;
+                    aspect-ratio:auto !important; margin:0 auto !important;
+                }
+                html.mtv-tv-layout.mtv-tv-play-page:not(.mtv-phone-immersive) .mtv-tv-actions {margin:0 0 5px !important;}
+                html.mtv-tv-layout.mtv-tv-play-page:not(.mtv-phone-immersive) .mtv-tv-episodes {margin:5px 0 12px !important;padding:2px 0 !important;}
+                html.mtv-tv-layout.mtv-tv-play-page:not(.mtv-phone-immersive) .mtv-tv-episode-strip {padding:4px 4px 8px;}
+                html.mtv-tv-layout.mtv-tv-play-page:not(.mtv-phone-immersive) .breadcrumb,
+                html.mtv-tv-layout.mtv-tv-play-page:not(.mtv-phone-immersive) .ewave-breadcrumb {margin-top:0 !important;margin-bottom:6px !important;padding-top:4px !important;padding-bottom:4px !important;}
                 html.mtv-tv-mode .mtv-tv-video-box > .mtv-tv-video-wrapper {
                     width:100% !important; height:100% !important; position:absolute !important; top:0 !important; left:0 !important; right:0 !important; bottom:0 !important;
                     padding:0 !important; margin:0 !important;
@@ -3968,6 +3984,44 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (actions.nextElementSibling !== box && box.parentElement) box.parentElement.insertBefore(actions,box);
             }
+            var fitTimer=0;
+            function fitTvPlayback(){
+                if(!remote||!playPage||document.hidden||!frameBox||!frameBox.isConnected||
+                    !root.classList.contains('mtv-tv-layout')||root.classList.contains('mtv-phone-immersive')||
+                    root.classList.contains('mtv-legacy-fullscreen-origin')||document.fullscreenElement||
+                    document.webkitFullscreenElement)return;
+                var h=window.innerHeight||root.clientHeight, parent=frameBox.parentElement;
+                if(!h||!parent)return;
+                var cs=getComputedStyle(parent);
+                var availableWidth=parent.clientWidth-(parseFloat(cs.paddingLeft)||0)-(parseFloat(cs.paddingRight)||0);
+                if(availableWidth<=0)return;
+                var boxRect=frameBox.getBoundingClientRect();
+                // Document position, not viewport position after the user scrolls.
+                var top=Math.max(0,boxRect.top+(window.scrollY||window.pageYOffset||0));
+                var tail=episodes&&episodes.isConnected?
+                    Math.max(0,episodes.getBoundingClientRect().bottom-boxRect.bottom):0;
+                var safety=Math.max(16,Math.round(h*0.035));
+                // Keep a usable player if an unusually tall site header makes fitting impossible.
+                // Existing vertical scrolling remains available in that case.
+                var minHeight=Math.min(h*0.32,availableWidth*9/16);
+                var height=Math.min(availableWidth*9/16,h*0.62,
+                    Math.max(minHeight,h-top-tail-safety));
+                var width=Math.floor(height*16/9);
+                height=width*9/16;
+                if(width<1||height<1)return;
+                var w=width+'px', v=height+'px';
+                if(frameBox.style.getPropertyValue('--mtv-fit-width')!==w)frameBox.style.setProperty('--mtv-fit-width',w);
+                if(frameBox.style.getPropertyValue('--mtv-fit-height')!==v)frameBox.style.setProperty('--mtv-fit-height',v);
+                frameBox.classList.add('mtv-tv-fit-player');
+                visibleTargets=null;
+            }
+            function scheduleTvPlaybackFit(){
+                if(!remote||!playPage)return;
+                if(fitTimer)clearTimeout(fitTimer);
+                fitTimer=setTimeout(function(){fitTimer=0;fitTvPlayback();},100);
+            }
+            window.addEventListener('resize',scheduleTvPlaybackFit,{passive:true});
+            window.addEventListener('load',scheduleTvPlaybackFit,{once:true});
             function setupFocusTargets() {
                 if(searchPage) {
                     // 실제 검색 결과: UL.ewave-vodlist__media > LI > DIV.detail > P > 두 버튼.
@@ -4141,6 +4195,14 @@ class MainActivity : AppCompatActivity() {
                     if(all.indexOf(document.activeElement)!==-1&&visible(document.activeElement))return true;
                     if(all.indexOf(lastFocus)!==-1&&setFocus(lastFocus))return true;
                 }
+                // A fresh play-page focus always targets fullscreen, including legacy TV.
+                // Do not restore a stale episode/player focus over the initial target.
+                if(initial&&playPage){
+                    var firstFull=all.find(function(el){return el.id==='mtv-tv-fullscreen';});
+                    if(!firstFull)return false;
+                    scrollTopOfPage();
+                    return setFocus(firstFull);
+                }
                 if(initial&&menuIntent(all))return true;
                 var saved=savedFocus(all);
                 if(saved&&setFocus(saved)){if(initial)centerOnListReturn(saved);return true;}
@@ -4148,8 +4210,7 @@ class MainActivity : AppCompatActivity() {
                 // 페이지 최초 진입 시 사이트/브라우저가 먼저 만든 포커스보다 명시적 목표를 우선.
                 var next=null;
                 if(playPage){
-                    next=legacy?all.find(function(el){return el.id==='mtv-tv-player-control';}):null;
-                    next=next||all.find(function(el){return el.id==='mtv-tv-fullscreen';});
+                    next=all.find(function(el){return el.id==='mtv-tv-fullscreen';});
                     if(!next)return false;
                 }else if(detailPage){
                     next=newestEpisode(all);
@@ -4349,6 +4410,7 @@ class MainActivity : AppCompatActivity() {
                 clockTimer=0;visibleTargets=null;initialRightFromMenu=null;
                 if(observer)observer.disconnect();
                 if(raf)clearTimeout(raf);
+                if(fitTimer)clearTimeout(fitTimer);fitTimer=0;
                 scheduled=false;raf=0;
             });
             window.addEventListener('pageshow',function(e){
@@ -4370,6 +4432,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     setupPlayer();
                     setupEpisodes();
+                    fitTvPlayback();
                     var gridReady=setupFocusTargets();
                     if(gridReady){root.classList.remove('mtv-tv-grid-pending');window.__mtvTvUiReady=true;}
                     visibleTargets=null;
@@ -4433,6 +4496,15 @@ class MainActivity : AppCompatActivity() {
                     all.find(function(el){return el.dataset.mtvKind==='poster';});
                 initialFocus=next?setFocus(next):restoreFocus(true);
                 if(!initialFocus)refresh();
+            };
+            window.__mtvFocusPlaybackFullscreen=function(){
+                if(!remote||!playPage||window.__mtvNativeMenuHoldingFocus||
+                    root.classList.contains('mtv-phone-immersive'))return;
+                fitTvPlayback();
+                visibleTargets=null;
+                var full=candidates().find(function(el){return el.id==='mtv-tv-fullscreen';});
+                if(!full){refresh();full=candidates().find(function(el){return el.id==='mtv-tv-fullscreen';});}
+                if(full){scrollTopOfPage();initialFocus=setFocus(full);}
             };
             window.__mtvRefreshTv=refresh;
             window.__mtvRestoreTvFocus=function(){
