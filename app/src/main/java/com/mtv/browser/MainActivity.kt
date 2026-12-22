@@ -470,9 +470,13 @@ class MainActivity : AppCompatActivity() {
             if(!isImmersionMode&&customView==null)syncTabletPlaybackLayout(newConfig)
         }else changeLayoutIfNeeded(newConfig,true)
     }
+    private var exitDialog: AlertDialog? = null
     private fun showExitDialog() {
+        if(isFinishing||isDestroyed||exitDialog?.isShowing==true)return
         val d=AlertDialog.Builder(this).setTitle("MTV").setMessage("앱을 종료하시겠습니까?")
             .setNegativeButton("취소",null).setPositiveButton("종료"){_,_->finish()}.create()
+        exitDialog=d
+        d.setOnDismissListener{if(exitDialog===d)exitDialog=null}
         d.setOnShowListener{d.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()}
         d.show()
     }
@@ -481,7 +485,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.34"}catch(_:Exception){"1.0.34"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.35"}catch(_:Exception){"1.0.35"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -4810,7 +4814,8 @@ class MainActivity : AppCompatActivity() {
         // mainPageUrl is set by main-frame callbacks, never by the iframe's history.
         val current=mainPageUrl?:webView.url
         if(isHomeUrl(current)){
-            if(nativeShell&&isTvMode){activeCategory="홈";updateChrome(current);nativeMenuFocus()}
+            // Only the confirmed Home screen requests exit. Fullscreen/overlays are handled first.
+            showExitDialog()
             return
         }
         val retryReturn=tvRetryAttempt!=null
