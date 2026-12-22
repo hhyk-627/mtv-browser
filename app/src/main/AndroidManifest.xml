@@ -9,8 +9,8 @@
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:icon="@drawable/ic_mtv_logo"
-        android:banner="@drawable/tv_banner"
+        android:icon="@mipmap/ic_mtv_launcher"
+        android:banner="@drawable/mtv_tv_banner"
         android:label="MTV"
         android:usesCleartextTraffic="false"
         android:theme="@style/Theme.AppCompat.NoActionBar">
@@ -27,6 +27,8 @@
 
         <activity
             android:name=".MainActivity"
+            android:icon="@mipmap/ic_mtv_launcher"
+            android:banner="@drawable/mtv_tv_banner"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard"
             android:exported="true">
             <intent-filter>

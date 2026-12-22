@@ -481,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.32"}catch(_:Exception){"1.0.32"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.33"}catch(_:Exception){"1.0.33"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -2525,6 +2525,7 @@ class MainActivity : AppCompatActivity() {
                         .yk-pannela, .left_ban { display: none !important; }
                         a[href*="banner2"], a[href*="type/999"] { display: none !important; }
                         .more-btn { display: none !important; }
+                        .mtv-redundant-detail-play { display:none !important; }
                         iframe[src*="ad"], [class*="banner"], [id*="banner"],
                         [class*="ranking"], [id*="ranking"], .rank-box, .notice-bar,
                         [class*="popup"], [id*="popup"] {
@@ -2853,6 +2854,67 @@ class MainActivity : AppCompatActivity() {
                         }
                     `;
                     (document.head || document.documentElement).appendChild(style);
+                }
+
+                // Detail only: retain the direct play action unless a usable episode link is visible.
+                if (location.pathname.indexOf('/vod/detail/')!==-1) {
+                    if (!window.__mtvRefreshDetailPlayButton) {
+                        var playlistSelector='.ewave-content__playlist,.ewave-playlist,ul.playlist,ol.playlist,.vod-play-list';
+                        function isDetailPlayLink(a){
+                            try {
+                                var u=new URL(a.getAttribute('href')||'',location.href);
+                                return u.origin===location.origin && u.pathname.indexOf('/vod/play/')!==-1;
+                            } catch(e){return false;}
+                        }
+                        function detailPlayLabel(a){return (a.textContent||'').replace(/\s+/g,'').trim();}
+                        function isDirectPlayLabel(a){
+                            return ['영상보기','영상재생','재생하기'].indexOf(detailPlayLabel(a))!==-1;
+                        }
+                        function usableEpisode(a,known){
+                            var label=detailPlayLabel(a);
+                            if(!isDetailPlayLink(a)||!label||label.length>50||isDirectPlayLabel(a)||
+                               a.closest('[hidden],[aria-hidden="true"],.more-btn,.ewave-vodlist__box'))return false;
+                            if(!known&&!/^제?\d+(?:\.\d+)?(?:화|회|부|편)$/.test(label))return false;
+                            var r=a.getBoundingClientRect(), cs=getComputedStyle(a);
+                            return r.width>0&&r.height>0&&cs.visibility!=='hidden'&&cs.display!=='none';
+                        }
+                        function refreshDetailPlayButton(){
+                            if(location.pathname.indexOf('/vod/detail/')===-1)return;
+                            var groups=Array.from(document.querySelectorAll(playlistSelector));
+                            var hasEpisode=groups.some(function(g){
+                                return Array.from(g.querySelectorAll('a[href]')).some(function(a){return usableEpisode(a,true);});
+                            });
+                            if(!hasEpisode){
+                                hasEpisode=Array.from(document.querySelectorAll('ul,ol')).some(function(g){
+                                    if(g.closest('header,.ewave-header,.ewave-vodlist__box,.mtv-tv-sidebar,.more-btn'))return false;
+                                    var links=Array.from(g.querySelectorAll('a[href]'));
+                                    return links.length>0&&links.filter(function(a){return usableEpisode(a,false);}).length>=Math.ceil(links.length*0.65);
+                                });
+                            }
+                            document.querySelectorAll('a[href*="/vod/play/"],a.mtv-redundant-detail-play').forEach(function(a){
+                                var hide=hasEpisode&&isDetailPlayLink(a)&&isDirectPlayLabel(a)&&
+                                    !a.closest(playlistSelector+',.ewave-vodlist__box,.ewave-vodlist__media,.mtv-tv-episodes,.more-btn,header,.ewave-header');
+                                a.classList.toggle('mtv-redundant-detail-play',hide);
+                            });
+                        }
+                        var detailPlayTimer=0;
+                        var detailPlayObserver=new MutationObserver(function(records){
+                            var relevant=records.some(function(r){
+                                if(r.type==='childList')return true;
+                                return r.target.matches&&r.target.matches(playlistSelector+',.tab-pane');
+                            });
+                            if(!relevant||detailPlayTimer)return;
+                            detailPlayTimer=setTimeout(function(){detailPlayTimer=0;refreshDetailPlayButton();},120);
+                        });
+                        window.__mtvRefreshDetailPlayButton=refreshDetailPlayButton;
+                        function observeDetailPlay(){
+                            if(document.body)detailPlayObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden','aria-hidden']});
+                            refreshDetailPlayButton();
+                        }
+                        window.addEventListener('pagehide',function(){detailPlayObserver.disconnect();if(detailPlayTimer)clearTimeout(detailPlayTimer);detailPlayTimer=0;});
+                        window.addEventListener('pageshow',observeDetailPlay);
+                        observeDetailPlay();
+                    }else window.__mtvRefreshDetailPlayButton();
                 }
 
                 // V13 공통: 현재 홈/카테고리는 새 문서를 요청하지 않고 최상단으로 이동합니다.
@@ -4432,6 +4494,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     setupPlayer();
                     setupEpisodes();
+                    if(detailPage&&window.__mtvRefreshDetailPlayButton)window.__mtvRefreshDetailPlayButton();
                     fitTvPlayback();
                     var gridReady=setupFocusTargets();
                     if(gridReady){root.classList.remove('mtv-tv-grid-pending');window.__mtvTvUiReady=true;}
