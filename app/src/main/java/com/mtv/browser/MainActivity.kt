@@ -481,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.33"}catch(_:Exception){"1.0.33"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.34"}catch(_:Exception){"1.0.34"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -868,7 +868,10 @@ class MainActivity : AppCompatActivity() {
                     customViewContainer.layoutParams=FrameLayout.LayoutParams(-1,-1)
                     customViewContainer.translationX=0f;customViewContainer.translationY=0f
                     view.translationX=0f;view.translationY=0f
-                    webView.evaluateJavascript("document.documentElement.classList.add('mtv-legacy-fullscreen-origin');",null)
+                    if (isVodPlayUrl(webView.url)) {
+                        webView.scrollTo(0,0)
+                        webView.evaluateJavascript("if(window.__mtvResetLegacyFullscreenOrigin)window.__mtvResetLegacyFullscreenOrigin(); document.documentElement.classList.add('mtv-legacy-fullscreen-origin');",null)
+                    } else webView.evaluateJavascript("document.documentElement.classList.add('mtv-legacy-fullscreen-origin');",null)
                     customViewContainer.addView(view,FrameLayout.LayoutParams(-1,-1,android.view.Gravity.CENTER))
                     customViewContainer.requestLayout();view.requestLayout()
                 }else customViewContainer.addView(view,FrameLayout.LayoutParams(-1,-1))
@@ -1242,15 +1245,31 @@ class MainActivity : AppCompatActivity() {
         }
         if (!isVodPlayUrl(webView.url) || customView != null || immersionRequestPending) return
         immersionRequestPending=true
+        if (legacyTvWebView) webView.scrollTo(0,0)
         val generation = pageGeneration
         webView.evaluateJavascript("""
             (function() {
                 var target = window.__mtvFindPlayer && window.__mtvFindPlayer();
                 if (!target) return false;
                 var box = target.closest('.ewave-player__video') || target;
+                if($legacyTvWebView && window.__mtvResetLegacyFullscreenOrigin)window.__mtvResetLegacyFullscreenOrigin(target);
                 box.classList.add('mtv-immersive-player');
                 document.documentElement.classList.add('mtv-phone-immersive');
-                if($legacyTvWebView)document.documentElement.classList.add('mtv-legacy-fullscreen-origin');
+                if($legacyTvWebView){
+                    document.documentElement.classList.add('mtv-legacy-fullscreen-origin');
+                    if(window.__mtvResetLegacyFullscreenOrigin){
+                        window.__mtvResetLegacyFullscreenOrigin(target);
+                        // Old WebViews may apply scroll anchoring on the next layout/frame.
+                        requestAnimationFrame(function(){
+                            if(!document.documentElement.classList.contains('mtv-phone-immersive'))return;
+                            window.__mtvResetLegacyFullscreenOrigin(target);
+                            requestAnimationFrame(function(){
+                                if(document.documentElement.classList.contains('mtv-phone-immersive'))
+                                    window.__mtvResetLegacyFullscreenOrigin(target);
+                            });
+                        });
+                    }
+                }
                 if (window.__mtvSetOuterFullscreen) window.__mtvSetOuterFullscreen(true);
                 return true;
             })();
@@ -1765,7 +1784,8 @@ class MainActivity : AppCompatActivity() {
                 if(legacy)s.textContent+=`
                     html iframe#buffer[src*="/ad/"], html iframe[src*="/ad/index.html"]{display:none!important}
                     html.mtv-legacy-fullscreen-origin,html.mtv-legacy-fullscreen-origin body{
-                        margin:0!important;padding:0!important;width:100%!important;max-width:none!important;overflow:hidden!important
+                        margin:0!important;padding:0!important;width:100%!important;max-width:none!important;overflow:hidden!important;
+                        scroll-behavior:auto!important;overflow-anchor:none!important
                     }
                     html.mtv-legacy-fullscreen-origin .mtv-tv-sidebar,
                     html.mtv-legacy-fullscreen-origin .mtv-tv-actions{display:none!important}
@@ -1833,6 +1853,26 @@ class MainActivity : AppCompatActivity() {
             window.__mtvFindPlayer = function() {
                 return findFrame() || document.querySelector('.ewave-player__video video');
             };
+            // A legacy fixed/fullscreen layer can inherit a scrolled page's origin.
+            // Reset only outer-page scroll containers, never the iframe's video or controls.
+            if($legacyTvWebView)window.__mtvResetLegacyFullscreenOrigin=function(player){
+                var target=player||window.__mtvFindPlayer();
+                if(!target||!target.isConnected)return;
+                var active=document.activeElement;
+                if(active&&active.closest('.mtv-tv-actions'))active.blur();
+                var el=target.parentElement;
+                while(el&&el!==document.body&&el!==document.documentElement){
+                    if(el.scrollTop)el.scrollTop=0;
+                    if(el.scrollLeft)el.scrollLeft=0;
+                    el=el.parentElement;
+                }
+                window.scrollTo(0,0);
+                if(document.scrollingElement){document.scrollingElement.scrollTop=0;document.scrollingElement.scrollLeft=0;}
+                if(document.documentElement){document.documentElement.scrollTop=0;document.documentElement.scrollLeft=0;}
+                if(document.body){document.body.scrollTop=0;document.body.scrollLeft=0;}
+                // Synchronous layout read before requesting native/CSS fullscreen.
+                target.getBoundingClientRect();
+            };
             var outer = false, hadNative = false, fallbackRequested = false;
             function post(type, value) {
                 var frame = findFrame();
@@ -1872,6 +1912,7 @@ class MainActivity : AppCompatActivity() {
                 var player = window.__mtvFindPlayer();
                 if (!player || outer) return;
                 if (mtvTablet && window.MtvMenu) {notifyNative('tablet-fullscreen');return;}
+                if($legacyTvWebView&&window.__mtvResetLegacyFullscreenOrigin)window.__mtvResetLegacyFullscreenOrigin(player);
                 window.__mtvSetOuterFullscreen(true);
                 var fallback = requestFallback;
                 try {
