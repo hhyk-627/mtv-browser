@@ -102,7 +102,15 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val historyReturnHandler = Handler(Looper.getMainLooper())
-    private val targetUrl = "https://meetgo20.top/"
+    private val defaultSiteUrl = "https://meetgo20.top/"
+    private var targetUrl = defaultSiteUrl
+    private val siteOrigin: String get() = targetUrl.removeSuffix("/")
+    private val siteHost: String get() = Uri.parse(targetUrl).host.orEmpty()
+    private var pendingSiteUrl: String? = null
+    private var requestedSiteUrl: String? = null
+    private var addressCheckPending = false
+    private var connectionRecoveryView: View? = null
+    private var addressChangeDialog: AlertDialog? = null
 
     private val adKeywords = listOf(
         "doubleclick", "googlesyndication", "adservice", "adnxs",
@@ -137,7 +145,6 @@ class MainActivity : AppCompatActivity() {
     private var searchPostUrl:String?=null
     private var searchPostData:ByteArray?=null
     private var mainPageUrl: String? = null
-    private var blockedNavigationRecovery = false
     private var returnListUrl: String? = null
     private var restoreReturnContent = false
     private var returnNavigationAt = 0L
@@ -278,6 +285,7 @@ class MainActivity : AppCompatActivity() {
         updateChrome(page)
     }
     private fun navigateMenu(name: String) {
+        if(connectionRecoveryView!=null){if(name=="홈")restartWithSite(targetUrl) else showSiteAddressDialog();return}
         val dest=if(name=="홈")targetUrl else menuLinks[name]
         if(dest==null){
             webView.evaluateJavascript(nativeMenuScript(),null)
@@ -303,6 +311,7 @@ class MainActivity : AppCompatActivity() {
         backNavigationStartedAt=0L;backMetricDestination=null
         pendingMenuUrl=dest;pendingMenuTime=now;menuStartedAt=now
         if(isVodPlayUrl(webView.url))webView.evaluateJavascript("window.__mtvLeavePlayer ? window.__mtvLeavePlayer() : (window.__mtvPauseMedia && window.__mtvPauseMedia());",null)
+        addressCheckPending=true
         webView.loadUrl(dest)
     }
     private fun completeMenuPosterFocus(url:String?) {
@@ -446,7 +455,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun changeLayoutIfNeeded(config: Configuration=resources.configuration,reload:Boolean) {
-        if(isDestroyed||appStopped||!nativeShell||!isTablet||isTvMode||isVodPlayUrl(webView.url)||isImmersionMode||customView!=null)return
+        if(isDestroyed||appStopped||connectionRecoveryView!=null||!nativeShell||!isTablet||isTvMode||isVodPlayUrl(webView.url)||isImmersionMode||customView!=null)return
         val next=desiredSide(config)
         if(next==sideLayout)return
         sideLayout=next;arrangeChrome();updateChrome(webView.url)
@@ -485,7 +494,7 @@ class MainActivity : AppCompatActivity() {
         if(isDestroyed||appStopped||settingsDialog?.isShowing==true)return
         val body=android.widget.LinearLayout(this).apply{orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(18),dp(10),dp(18),dp(12))}
         fun line(s:String):android.widget.TextView=android.widget.TextView(this).apply{text=s;textSize=15f;setPadding(0,dp(8),0,dp(8));body.addView(this)}
-        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.35"}catch(_:Exception){"1.0.35"}
+        val version=try{packageManager.getPackageInfo(packageName,0).versionName?:"1.0.36"}catch(_:Exception){"1.0.36"}
         line("현재 버전  "+version)
         val latest=line("최신 버전  확인 전")
         var selectedUpdate:MtvUpdater.Release?=null
@@ -506,6 +515,8 @@ class MainActivity : AppCompatActivity() {
         }
         body.addView(checkVersion)
         body.addView(install)
+        line("현재 사이트 주소  "+targetUrl)
+        body.addView(actionLabel("사이트 주소 변경"){settingsDialog?.dismiss();showSiteAddressDialog()})
         if(isTablet||isTvMode){
             line("기기 날짜/시간 자동 사용")
             listOf("show_time" to "시간 표시","show_date" to "날짜 표시").forEach{(key,label)->
@@ -546,7 +557,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun nativeMenuScript(): String = """
         (function(){
-            if(window!==window.top||location.origin!=='https://meetgo20.top'||!window.MtvMenu)return;
+            if(window!==window.top||location.origin!=='$siteOrigin'||!window.MtvMenu)return;
             var menu=document.querySelector('.ewave-header__menu');
             if(menu){
                 var items=Array.from(menu.querySelectorAll('a[href]')).map(function(a){
@@ -586,6 +597,8 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingSiteUrl=normalizeSiteAddress(savedInstanceState?.getString("mtv_candidate_site"))
+        targetUrl=pendingSiteUrl?:storedSiteUrl()
 
         val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
         isTvMode = uiModeManager.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
@@ -632,7 +645,7 @@ class MainActivity : AppCompatActivity() {
         if (isTvMode) { if(nativeShell) nativeMenuFocus() else webView.requestFocus() }
         // Recover the current first-party page if Android must recreate the Activity.
         // Web media itself cannot survive process/Activity destruction.
-        val savedPage=if(isTablet)savedInstanceState?.getString("mtv_current_page") else null
+        val savedPage=if(isTablet&&pendingSiteUrl==null)savedInstanceState?.getString("mtv_current_page") else null
         val resumePage=savedPage?.takeIf{firstPartyUrl(it)!=null&&(isListUrl(it)||isVodPlayUrl(it)||watchUrl(it,"detail")!=null)}?:targetUrl
         browseUrl=savedInstanceState?.getString("mtv_browse_page")?.takeIf{isListUrl(it)}
         browseCategory=savedInstanceState?.getString("mtv_browse_category")?.takeIf{it=="홈"||it in categories}?:"홈"
@@ -640,12 +653,14 @@ class MainActivity : AppCompatActivity() {
         searchPostUrl=savedInstanceState?.getString("mtv_search_url")?.takeIf{isSearchUrl(it)}
         searchPostData=savedInstanceState?.getByteArray("mtv_search_post")?.takeIf{it.size<=8000}
         updateChrome(resumePage)
+        addressCheckPending=isListUrl(resumePage)
         val restoredPost=searchPostData
         if(restoredPost!=null&&isSearchUrl(resumePage)&&samePage(searchPostUrl,resumePage))webView.postUrl(resumePage,restoredPost)
         else webView.loadUrl(resumePage)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        (requestedSiteUrl?:pendingSiteUrl)?.let{outState.putString("mtv_candidate_site",it)}
         if(isTablet&&::webView.isInitialized&&!isDestroyed){
             outState.putString("mtv_current_page",mainPageUrl?:webView.url)
             outState.putString("mtv_browse_page",browseUrl)
@@ -708,8 +723,16 @@ class MainActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val req = request ?: return true
                 if (req.isForMainFrame) {
+                    if(connectionRecoveryView!=null)return true
                     if (firstPartyUrl(req.url.toString()) != null) return false
-                    showBlockedNavigation()
+                    val cleartext=req.url.scheme.equals("http",ignoreCase=true)
+                    if(addressCheckPending && req.isRedirect && !req.hasGesture()){
+                        val candidate=normalizeSiteAddress(req.url.toString())
+                        showConnectionRecovery("사이트 주소가 변경되었거나 허용되지 않은 이동입니다. HTTPS로만 연결할 수 있습니다.")
+                        if(candidate!=null&&candidate!=targetUrl)requestSiteChange(candidate)
+                    }else if(addressCheckPending||pendingSiteUrl!=null){
+                        showConnectionRecovery(if(cleartext)"보안을 위해 HTTP 연결을 차단했습니다. HTTPS 주소를 확인해 주세요." else "허용되지 않은 사이트 이동입니다.")
+                    }else showBlockedNavigation()
                     return true
                 }
                 // Secure embedded player/navigation is permitted; no external-app, file or
@@ -720,17 +743,36 @@ class MainActivity : AppCompatActivity() {
             override fun onReceivedSslError(view: WebView?, handler: android.webkit.SslErrorHandler?,
                 error: android.net.http.SslError?) {
                 handler?.cancel() // Never proceed through an invalid TLS certificate.
+                val failed=error?.url
+                if(failed!=null&&(failed==mainPageUrl||failed==targetUrl))showConnectionRecovery("HTTPS 인증서를 확인할 수 없습니다. 주소를 확인해 주세요.")
+            }
+
+            override fun onReceivedError(view: WebView?,request: WebResourceRequest?,error: android.webkit.WebResourceError?) {
+                super.onReceivedError(view,request,error)
+                if(request?.isForMainFrame==true&&(request.url.toString()==mainPageUrl||addressCheckPending||pendingSiteUrl!=null)){
+                    val candidate=if(addressCheckPending&&request.url.scheme.equals("http",ignoreCase=true))normalizeSiteAddress(request.url.toString()) else null
+                    showConnectionRecovery("사이트 연결에 실패했습니다. 네트워크와 주소를 확인해 주세요.")
+                    if(candidate!=null&&candidate!=targetUrl)requestSiteChange(candidate)
+                }
+            }
+
+            override fun onReceivedHttpError(view: WebView?,request: WebResourceRequest?,response: WebResourceResponse?) {
+                super.onReceivedHttpError(view,request,response)
+                if(request?.isForMainFrame==true&&(request.url.toString()==mainPageUrl||addressCheckPending||pendingSiteUrl!=null))
+                    showConnectionRecovery("서버 연결 오류 (HTTP 상태 "+(response?.statusCode?:0)+"). 주소를 확인해 주세요.")
             }
 
             override fun onSafeBrowsingHit(view: WebView, request: WebResourceRequest,
                 threatType: Int, callback: SafeBrowsingResponse) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     callback.backToSafety(false)
+                    if(request.isForMainFrame)showConnectionRecovery("안전하지 않은 페이지가 차단되었습니다. 사이트 주소를 확인해 주세요.")
                 }
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if(connectionRecoveryView!=null){view?.stopLoading();return}
                 // shouldOverrideUrlLoading is not called for every redirect/navigation.
                 if (!guardMainFrame(view, url)) return
                 val expected=historyReturnTarget
@@ -794,9 +836,10 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
-                if (view?.url == url && !isDestroyed) {
+                if (view?.url == url && !isDestroyed && connectionRecoveryView==null) {
                     if (!guardMainFrame(view, url)) return
-                    blockedNavigationRecovery = false
+                    addressCheckPending = false
+                    commitSiteAddress(url)
                     if(samePage(listReturnProgressDest,url))clearListReturnProgress()
                     prepareCachedListReturn(url)
                     if (playbackPageStartedAt > 0L) logTvPerf("video page visible: " + (android.os.SystemClock.elapsedRealtime() - playbackPageStartedAt) + "ms")
@@ -819,8 +862,9 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (view?.url != url || isDestroyed) return
+                if (view?.url != url || isDestroyed || connectionRecoveryView!=null) return
                 if (!guardMainFrame(view, url)) return
+                addressCheckPending=false
                 if(samePage(listReturnProgressDest,url))clearListReturnProgress()
                 prepareCachedListReturn(url)
                 commitRoute(url)
@@ -861,7 +905,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (isDestroyed || customView != null || view == null) {
+                if (isDestroyed || connectionRecoveryView!=null || customView != null || view == null) {
                     callback?.onCustomViewHidden()
                     return
                 }
@@ -941,7 +985,7 @@ class MainActivity : AppCompatActivity() {
     // 네이티브 전체화면도 같은 Activity의 Window를 사용하므로 별도 WakeLock이 필요하지 않습니다.
     private fun updateScreenAwake(url: String?) {
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        if (!isDestroyed && !appStopped && isVodPlayUrl(url)) {
+        if (!isDestroyed && !appStopped && connectionRecoveryView==null && isVodPlayUrl(url)) {
             window.addFlags(flag)
         } else {
             window.clearFlags(flag)
@@ -1169,7 +1213,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installPageUi(url: String?) {
-        if (injectedGeneration == pageGeneration) return
+        if (connectionRecoveryView!=null || injectedGeneration == pageGeneration) return
         if (firstPartyUrl(url) == null) return
         injectedGeneration = pageGeneration
         // Old WebViews without document-start still receive the common style and history hooks.
@@ -1192,7 +1236,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshPageUi() {
-        if(firstPartyUrl(webView.url)==null)return
+        if(connectionRecoveryView!=null||firstPartyUrl(webView.url)==null)return
         if(nativeShell)webView.evaluateJavascript(nativeMenuScript(),null)
         webView.evaluateJavascript("""
             (function() {
@@ -1300,12 +1344,11 @@ class MainActivity : AppCompatActivity() {
 
         if (messageListenerSupported) {
             WebViewCompat.addWebMessageListener(
-                webView, "MtvMenu", setOf("https://meetgo20.top")
+                webView, "MtvMenu", setOf(siteOrigin)
             ) { _, message, sourceOrigin, isMainFrame, _ ->
-                if (isDestroyed || (isTvMode && appStopped) || !isMainFrame || sourceOrigin.scheme != "https" ||
-                    sourceOrigin.host != "meetgo20.top") return@addWebMessageListener
-                val current = Uri.parse(webView.url.orEmpty())
-                if (current.scheme != "https" || current.host != "meetgo20.top") return@addWebMessageListener
+                if (isDestroyed || connectionRecoveryView!=null || (isTvMode && appStopped) || !isMainFrame || sourceOrigin.scheme != "https" ||
+                    sourceOrigin.host != siteHost || (sourceOrigin.port!=-1 && sourceOrigin.port!=443)) return@addWebMessageListener
+                if(firstPartyUrl(webView.url)==null)return@addWebMessageListener
                 val rawMessage = message.data.orEmpty()
                 if(rawMessage.startsWith("native-search-post:")){
                     val data=try{JSONObject(rawMessage.removePrefix("native-search-post:").take(12000))}catch(_:Exception){null}
@@ -1376,15 +1419,15 @@ class MainActivity : AppCompatActivity() {
 
         if (documentStartSupported) {
             WebViewCompat.addDocumentStartJavaScript(
-                webView, commonEarlyStyleScript(), setOf("https://meetgo20.top")
+                webView, commonEarlyStyleScript(), setOf(siteOrigin)
             )
             WebViewCompat.addDocumentStartJavaScript(
-                webView, watchHistoryScript(), setOf("https://meetgo20.top")
+                webView, watchHistoryScript(), setOf(siteOrigin)
             )
-            WebViewCompat.addDocumentStartJavaScript(webView,listScrollScript(),setOf("https://meetgo20.top"))
+            WebViewCompat.addDocumentStartJavaScript(webView,listScrollScript(),setOf(siteOrigin))
             // 반드시 최초 loadUrl() 전에 등록합니다.
             WebViewCompat.addDocumentStartJavaScript(
-                webView, phonePermissionScript(), setOf("https://meetgo20.top")
+                webView, phonePermissionScript(), setOf(siteOrigin)
             )
             WebViewCompat.addDocumentStartJavaScript(
                 webView, phonePlayerScript(), setOf("https://xiaoca.top")
@@ -1486,10 +1529,12 @@ class MainActivity : AppCompatActivity() {
         return u.buildUpon().fragment(null).build().toString()
     }
 
+    private fun watchHistoryPrefsName():String = if(targetUrl==defaultSiteUrl) "mtv_watch_history" else "mtv_watch_history_"+siteHost
+
     private fun readWatchHistory(): MutableList<WatchEntry> {
         val entries = mutableListOf<WatchEntry>()
         try {
-            val data = JSONArray(getSharedPreferences("mtv_watch_history", MODE_PRIVATE)
+            val data = JSONArray(getSharedPreferences(watchHistoryPrefsName(), MODE_PRIVATE)
                 .getString("entries", "[]") ?: "[]")
             for (i in 0 until minOf(data.length(), 10)) {
                 val obj = data.optJSONObject(i) ?: continue
@@ -1508,7 +1553,7 @@ class MainActivity : AppCompatActivity() {
             data.put(JSONObject().put("title", item.title).put("episode", item.episode)
                 .put("detail", item.detail).put("play", item.play).put("watchedAt", item.watchedAt))
         }
-        getSharedPreferences("mtv_watch_history", MODE_PRIVATE).edit()
+        getSharedPreferences(watchHistoryPrefsName(), MODE_PRIVATE).edit()
             .putString("entries", data.toString()).apply()
     }
 
@@ -1616,7 +1661,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun watchHistoryScript(): String = """
         (function(){
-            if(window!==window.top||location.origin!=='https://meetgo20.top'||window.__mtvWatchHistory)return;
+            if(window!==window.top||location.origin!=='$siteOrigin'||window.__mtvWatchHistory)return;
             window.__mtvWatchHistory=true;
             var detailPage=location.pathname.indexOf('/vod/detail/')!==-1;
             var playPage=location.pathname.indexOf('/vod/play/')!==-1;
@@ -1714,7 +1759,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun commonEarlyStyleScript(): String = """
         (function(){
-            if (window !== window.top || location.origin !== 'https://meetgo20.top') return;
+            if (window !== window.top || location.origin !== '$siteOrigin') return;
             var tv=$isTvMode, native=$nativeShell, tablet=$isTablet, legacy=$legacyTvWebView;
             function install(){
                 var root=document.documentElement;
@@ -1820,7 +1865,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun phonePermissionScript(): String = """
         (function() {
-            if (window !== window.top || location.origin !== 'https://meetgo20.top' ||
+            if (window !== window.top || location.origin !== '$siteOrigin' ||
                 location.pathname.indexOf('/vod/play/') === -1) return;
             function isPlayer(frame) {
                 if (!frame || frame.tagName !== 'IFRAME' || frame.id === 'buffer' || frame.id === 'install') return false;
@@ -2037,8 +2082,8 @@ class MainActivity : AppCompatActivity() {
             var permittedParent = false;
             try {
                 permittedParent = (location.ancestorOrigins &&
-                    Array.from(location.ancestorOrigins).indexOf('https://meetgo20.top') !== -1) ||
-                    (document.referrer && new URL(document.referrer).origin === 'https://meetgo20.top');
+                    Array.from(location.ancestorOrigins).indexOf('$siteOrigin') !== -1) ||
+                    (document.referrer && new URL(document.referrer).origin === '$siteOrigin');
             } catch (e) {}
             if (!permittedParent) return;
             // 부모에서 시작한 전체화면만 플레이어 축소 버튼과 동기화합니다.
@@ -2123,7 +2168,7 @@ class MainActivity : AppCompatActivity() {
                 var box=mode?buildTvOsd():tvOsd;
                 if (box) box.style.display=mode?'block':'none';
                 if (wasSpeed!==(mode==='speed')) {
-                    window.parent.postMessage({mtv:'tv-speed-menu',value:mode==='speed'},'https://meetgo20.top');
+                    window.parent.postMessage({mtv:'tv-speed-menu',value:mode==='speed'},'$siteOrigin');
                 }
                 if (!mode) return;
                 updateTvOsd();
@@ -2233,7 +2278,7 @@ class MainActivity : AppCompatActivity() {
             }
             var mtvFsSelector = '.art-control-fullscreen, [aria-label="Exit fullscreen"], [title="Exit fullscreen"]';
             window.addEventListener('message', function(event) {
-                if (event.source !== window.parent || event.origin !== 'https://meetgo20.top' ||
+                if (event.source !== window.parent || event.origin !== '$siteOrigin' ||
                     !event.data || typeof event.data !== 'object') return;
                 if (event.data.mtv === 'outer-fullscreen') {
                     var changed = mtvOuter !== (event.data.value === true);
@@ -2263,13 +2308,13 @@ class MainActivity : AppCompatActivity() {
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 if(!mtvOuter){
-                    window.parent.postMessage({mtv:'touch-fullscreen'},'https://meetgo20.top');
+                    window.parent.postMessage({mtv:'touch-fullscreen'},'$siteOrigin');
                     return;
                 }
                 mtvOuter = false;
                 if(mtvTablet&&document.documentElement)document.documentElement.classList.remove('mtv-tablet-outer');
                 if (mtvTv) {clearTvSeek();changeOsd('');if(document.documentElement)document.documentElement.classList.remove('mtv-tv-outer');}
-                window.parent.postMessage({mtv:'exit-outer-fullscreen'}, 'https://meetgo20.top');
+                window.parent.postMessage({mtv:'exit-outer-fullscreen'}, '$siteOrigin');
             }
             document.addEventListener('click', exitOuter, true);
             document.addEventListener('keydown', exitOuter, true);
@@ -2382,7 +2427,7 @@ class MainActivity : AppCompatActivity() {
                         g.mode=g.inline&&Math.abs(dy)>Math.abs(dx)*1.15?'scroll':'ignore';
                     if(g.mode==='scroll'){
                         var delta=g.lastY-y;
-                        if(delta)window.parent.postMessage({mtv:'inline-scroll',value:Math.max(-160,Math.min(160,delta))},'https://meetgo20.top');
+                        if(delta)window.parent.postMessage({mtv:'inline-scroll',value:Math.max(-160,Math.min(160,delta))},'$siteOrigin');
                         g.lastY=y;
                     }
                 },{capture:true,passive:false});
@@ -2443,13 +2488,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 if(!installTouchStyle())document.addEventListener('DOMContentLoaded',installTouchStyle,{once:true});
             }
-            window.parent.postMessage({mtv:'player-ready'}, 'https://meetgo20.top');
+            window.parent.postMessage({mtv:'player-ready'}, '$siteOrigin');
 
             window.__mtvPhonePlayer = true;
             var started = Date.now(), attempts = 0, pending = false, done = false;
             var lastAttempt = 0, timer = null, reportedPlaying=false;
             function tvPerf(stage) {
-                if(mtvTv)window.parent.postMessage({mtv:'tv-perf',value:{stage:stage,elapsed:Math.min(999999,Math.max(0,Date.now()-started))}},'https://meetgo20.top');
+                if(mtvTv)window.parent.postMessage({mtv:'tv-perf',value:{stage:stage,elapsed:Math.min(999999,Math.max(0,Date.now()-started))}},'$siteOrigin');
             }
             function hasSource(v) {
                 return !!(v && (v.currentSrc || v.getAttribute('src') || v.srcObject ||
@@ -2481,7 +2526,7 @@ class MainActivity : AppCompatActivity() {
                 if (!v.paused && !v.ended) {
                     if(mtvTv&&!reportedPlaying&&v.currentTime>0&&v.readyState>=2){
                         reportedPlaying=true;tvPerf('playing');
-                        window.parent.postMessage({mtv:'media-playing'},'https://meetgo20.top');
+                        window.parent.postMessage({mtv:'media-playing'},'$siteOrigin');
                     }
                     stop(); return;
                 }
@@ -2511,7 +2556,7 @@ class MainActivity : AppCompatActivity() {
                 if (e.target && e.target.tagName === 'VIDEO') {
                     if(!reportedPlaying){
                         reportedPlaying=true;tvPerf('playing');
-                        window.parent.postMessage({mtv:'media-playing'},'https://meetgo20.top');
+                        window.parent.postMessage({mtv:'media-playing'},'$siteOrigin');
                     }
                     stop();
                 }
@@ -2561,7 +2606,7 @@ class MainActivity : AppCompatActivity() {
         val phoneMenuEnabled = !sideLayout && !nativeShell
         val js = """
             (function() {
-                if (location.origin !== "https://meetgo20.top" || window !== window.top) return;
+                if (location.origin !== "$siteOrigin" || window !== window.top) return;
                 if (!document.getElementById('mtv-clean-style')) {
                     var style = document.createElement('style');
                     style.id = 'mtv-clean-style';
@@ -3159,7 +3204,7 @@ class MainActivity : AppCompatActivity() {
                 window.__mtvTunePosters();
 
                 // 휴대폰 전용: 가운데 기존 Swiper를 유지하고 홈/기능 버튼은 좌우에 고정합니다.
-                if ($phoneMenuEnabled && location.origin === 'https://meetgo20.top') {
+                if ($phoneMenuEnabled && location.origin === '$siteOrigin') {
                     document.documentElement.classList.add('mtv-phone-layout');
 
                     function openPhoneFullscreen(event) {
@@ -3228,7 +3273,7 @@ class MainActivity : AppCompatActivity() {
                             home = document.createElement('a');
                             home.className = 'mtv-phone-menu-home';
                             home.id = 'mtv-home-menu-btn';
-                            home.href = 'https://meetgo20.top/';
+                            home.href = '$targetUrl';
                             home.title = '홈';
                             home.setAttribute('aria-label', '홈');
                             home.textContent = '⌂';
@@ -3367,7 +3412,7 @@ class MainActivity : AppCompatActivity() {
     // TV 전용 DOM. 원래 URL/검색 폼/플레이어 iframe은 보존합니다.
     private fun tvUiScript(): String = """
         (function() {
-            if (window !== window.top || location.origin !== 'https://meetgo20.top') return;
+            if (window !== window.top || location.origin !== '$siteOrigin') return;
             if (window.__mtvRefreshTv) { window.__mtvRefreshTv(); return; }
             var root = document.documentElement;
             root.classList.add('mtv-tv-mode');
@@ -4643,6 +4688,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (isDestroyed) return
+                if(connectionRecoveryView!=null){showExitDialog();return}
                 if (isTvMode && tvFullscreenActive() && tvSpeedMenuOpen) {
                     tvSpeedMenuOpen = false
                     sendTvPlaybackKey("back")
@@ -4684,6 +4730,137 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    // Site addresses are origins only. HTTP text is converted before any network use.
+    private fun normalizeSiteAddress(raw:String?):String? {
+        val value=raw?.trim()?.takeIf{it.isNotEmpty()&&it.length<=2048}?:return null
+        return try {
+            val u=java.net.URI(if(value.contains("://"))value else "https://"+value)
+            val scheme=u.scheme?.lowercase(java.util.Locale.ROOT)?:return null
+            val host=u.host?.lowercase(java.util.Locale.ROOT)?:return null
+            if(scheme!="https"&&scheme!="http")return null
+            val port=if(scheme=="https")443 else 80
+            if(u.port!=-1&&u.port!=port)return null
+            if(!u.rawAuthority.equals(host,ignoreCase=true)&&!u.rawAuthority.equals(host+":"+port,ignoreCase=true))return null
+            if(u.rawUserInfo!=null||u.rawQuery!=null||u.rawFragment!=null||
+                u.rawPath.orEmpty() !in setOf("","/","/index.php","/index.php/"))return null
+            val labels=host.split('.')
+            if(host.length>253||labels.size<2||!labels.last().matches(Regex("[a-z]{2,63}"))||
+                labels.any{!it.matches(Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"))})return null
+            "https://"+host+"/"
+        }catch(_:Exception){null}
+    }
+
+    private fun storedSiteUrl():String=normalizeSiteAddress(prefs.getString("site_url",defaultSiteUrl))?:defaultSiteUrl
+
+    // Recreate WebView to register exactly one authorized origin, including the player parent.
+    // The pending candidate is passed in Activity state and stored only on a successful HTTPS commit.
+    private fun restartWithSite(raw:String){
+        val candidate=normalizeSiteAddress(raw)?:return
+        if(isFinishing||isDestroyed||requestedSiteUrl!=null)return
+        requestedSiteUrl=candidate
+        recreate()
+    }
+
+    private fun commitSiteAddress(url:String?){
+        val candidate=pendingSiteUrl?:return
+        if(connectionRecoveryView!=null||firstPartyUrl(url)==null||!isListUrl(url))return
+        val previous=storedSiteUrl()
+        prefs.edit().putString("site_url",candidate).apply()
+        pendingSiteUrl=null
+        if(previous!=candidate)android.widget.Toast.makeText(this,"HTTPS 사이트 주소가 저장되었습니다.",android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun requestSiteChange(candidate:String){
+        if(isFinishing||isDestroyed||addressChangeDialog?.isShowing==true)return
+        val dialog=AlertDialog.Builder(this).setTitle("사이트 주소 변경 감지")
+            .setMessage("새 주소가 감지되었습니다.\n\n"+candidate+"\n\n신뢰하는 주소이면 HTTPS로 연결합니다. 연결 성공 후 저장됩니다.")
+            .setNegativeButton("취소",null)
+            .setPositiveButton("HTTPS로 연결"){_,_->restartWithSite(candidate)}.create()
+        addressChangeDialog=dialog
+        dialog.setOnDismissListener{if(addressChangeDialog===dialog)addressChangeDialog=null}
+        dialog.setOnShowListener{dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()}
+        dialog.show()
+    }
+
+    private fun showSiteAddressDialog(){
+        if(isFinishing||isDestroyed||addressChangeDialog?.isShowing==true)return
+        val input=EditText(this).apply{
+            setSingleLine(true);inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(targetUrl);setSelection(text.length)
+        }
+        val box=android.widget.LinearLayout(this).apply{
+            orientation=android.widget.LinearLayout.VERTICAL;setPadding(dp(20),dp(8),dp(20),dp(4));addView(input)
+        }
+        val dialog=AlertDialog.Builder(this).setTitle("사이트 주소 변경")
+            .setMessage("신뢰하는 사이트 주소만 입력해 주세요. 실제 HTTP 통신은 차단되며 HTTPS 연결 성공 후 저장됩니다.")
+            .setView(box).setNegativeButton("취소",null).setPositiveButton("연결",null).create()
+        addressChangeDialog=dialog
+        dialog.setOnDismissListener{if(addressChangeDialog===dialog)addressChangeDialog=null}
+        dialog.setOnShowListener{
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener{
+                val candidate=normalizeSiteAddress(input.text.toString())
+                if(candidate==null){input.error="올바른 사이트 기본 주소를 입력하세요.";return@setOnClickListener}
+                dialog.dismiss();restartWithSite(candidate)
+            }
+            input.requestFocus()
+        }
+        dialog.show()
+    }
+
+    // Native recovery is independent of DOM, player frame, and WebView feature support.
+    private fun showConnectionRecovery(message:String){
+        if(isFinishing||isDestroyed||connectionRecoveryView!=null)return
+        addressCheckPending=false
+        pageGeneration++;injectedGeneration=-1L;backCheckPending=false;backCheckToken++
+        mainHandler.removeCallbacksAndMessages(null)
+        historyReturnHandler.removeCallbacksAndMessages(null);historyReturnTarget=null
+        returnListUrl=null;returnNavigationAt=0L;firstPosterDestination=null;pendingMenuUrl=null
+        clearTvPlaybackWait();clearTvRetry();clearListReturnProgress()
+        finishLegacyTvMask(legacyTvMaskGeneration)
+        if(customView!=null)playerChromeClient.onHideCustomView()
+        else if(isImmersionMode){isImmersionMode=false;showSystemBars()}
+        immersionRequestPending=false
+        tvSpeedMenuOpen=false;playbackPageStartedAt=0L
+        updateScreenAwake(null)
+        val scroll=android.widget.ScrollView(this).apply{
+            isFillViewport=true;setBackgroundColor(Color.BLACK);isFocusable=false
+        }
+        val panel=android.widget.LinearLayout(this).apply{
+            orientation=android.widget.LinearLayout.VERTICAL;gravity=android.view.Gravity.CENTER
+            setPadding(dp(24),dp(16),dp(24),dp(16))
+        }
+        fun line(value:String,size:Float,color:Int){
+            panel.addView(android.widget.TextView(this).apply{
+                text=value;textSize=size;setTextColor(color);gravity=android.view.Gravity.CENTER
+                setPadding(0,dp(8),0,dp(8))
+            },android.widget.LinearLayout.LayoutParams(-1,-2))
+        }
+        line("사이트에 연결할 수 없습니다",22f,Color.WHITE)
+        line(message+"\n\n현재 주소: "+targetUrl,15f,Color.LTGRAY)
+        val actions=mutableListOf<android.widget.TextView>()
+        fun add(label:String,action:()->Unit){
+            val button=actionLabel(label,action).apply{isFocusableInTouchMode=true}
+            actions.add(button)
+            panel.addView(button,android.widget.LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
+        }
+        add("다시 연결"){restartWithSite(targetUrl)}
+        add("사이트 주소 변경"){showSiteAddressDialog()}
+        add("설정 / 앱 업데이트"){showSettings()}
+        if(targetUrl!=storedSiteUrl())add("기존 주소로 돌아가기"){restartWithSite(storedSiteUrl())}
+        add("앱 종료"){showExitDialog()}
+        actions.forEachIndexed{i,v->
+            v.nextFocusUpId=actions[(i-1).coerceAtLeast(0)].id
+            v.nextFocusDownId=actions[(i+1).coerceAtMost(actions.lastIndex)].id
+            v.nextFocusLeftId=v.id;v.nextFocusRightId=v.id
+        }
+        scroll.addView(panel,FrameLayout.LayoutParams(-1,-1))
+        connectionRecoveryView=scroll
+        webView.visibility=View.INVISIBLE
+        rootLayout.addView(scroll,FrameLayout.LayoutParams(-1,-1))
+        webView.stopLoading()
+        if(isTvMode||sideLayout)actions.first().requestFocus()
+    }
+
     private fun firstPartyUrl(url:String?):Uri? {
         if(url.isNullOrBlank()||url.length>4096)return null
         return try {
@@ -4691,9 +4868,9 @@ class MainActivity : AppCompatActivity() {
             // Match the full authority (not a substring or a decoded host); reject
             // user-info, ambiguous hosts, non-standard ports and malformed URLs.
             if(parsed.scheme.equals("https",ignoreCase=true) &&
-                (parsed.rawAuthority.equals("meetgo20.top",ignoreCase=true) ||
-                 parsed.rawAuthority.equals("meetgo20.top:443",ignoreCase=true)) &&
-                parsed.host.equals("meetgo20.top",ignoreCase=true) && parsed.rawUserInfo==null)
+                (parsed.rawAuthority.equals(siteHost,ignoreCase=true) ||
+                 parsed.rawAuthority.equals(siteHost+":443",ignoreCase=true)) &&
+                parsed.host.equals(siteHost,ignoreCase=true) && parsed.rawUserInfo==null)
                 Uri.parse(url) else null
         } catch(_:java.net.URISyntaxException){null}
     }
@@ -4713,35 +4890,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun guardMainFrame(view:WebView?,url:String?):Boolean {
+        if(connectionRecoveryView!=null)return false
         if(firstPartyUrl(url)!=null)return true
-        // Only main-frame callbacks reach here. Never inject MTV scripts into a
-        // redirected foreign page. One recovery per blocked redirect chain.
-        view?.stopLoading()
-        clearTvRetry()
-        clearListReturnProgress()
         if(isDestroyed||appStopped)return false
-        showBlockedNavigation()
-        // Do not auto-retry browser error or Safe Browsing warning pages.
-        val scheme=url?.let{Uri.parse(it).scheme?.lowercase(java.util.Locale.ROOT)}
-        if(!blockedNavigationRecovery && scheme in setOf("https","http")){
-            blockedNavigationRecovery=true
-            val browser=view ?: return false
-            browser.post {
-                if(!isDestroyed&&!appStopped && firstPartyUrl(browser.url)==null){
-                    pendingMenuUrl=null
-                    historyReturnHandler.removeCallbacksAndMessages(null)
-                    historyReturnTarget=null
-                    returnListUrl=null
-                    returnNavigationAt=0L
-                    holdMenuFocus=false
-                    firstPosterDestination=null
-                    updateScreenAwake(null)
-                    browser.loadUrl(targetUrl)
-                }
-            }
-        }
+        val candidate=if(addressCheckPending)normalizeSiteAddress(url) else null
+        showConnectionRecovery("보안을 위해 허용되지 않은 사이트 연결을 차단했습니다.")
+        if(candidate!=null&&candidate!=targetUrl)requestSiteChange(candidate)
         return false
     }
+
     private fun samePage(a:String?,b:String?):Boolean {
         val x=firstPartyUrl(a)?:return false
         val y=firstPartyUrl(b)?:return false
@@ -4889,7 +5046,7 @@ class MainActivity : AppCompatActivity() {
         if(isTvMode)logTvPerf("back explicit list load")
         val post=searchPostData
         if(fromWork&&post!=null&&isSearchUrl(dest)&&samePage(searchPostUrl,dest))webView.postUrl(dest,post)
-        else webView.loadUrl(dest)
+        else {addressCheckPending=isListUrl(dest);webView.loadUrl(dest)}
         if(isTvMode)logTvPerf("back load dispatched: "+(android.os.SystemClock.elapsedRealtime()-now)+"ms")
     }
 
@@ -4910,7 +5067,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun listScrollScript():String = """
         (function(){
-            if(window!==window.top||location.origin!=='https://meetgo20.top'||window.__mtvListScroll)return;
+            if(window!==window.top||location.origin!=='$siteOrigin'||window.__mtvListScroll)return;
             var path=location.pathname;
             if(path!=='/'&&path!=='/index.php'&&path!=='/index.php/'&&!/^\/(?:index[.]php\/)?vod\/(?:show|type|search|index)(?:\/|[.]html|$)/.test(path))return;
             window.__mtvListScroll=true;
@@ -4993,6 +5150,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isDestroyed = true
+        addressChangeDialog?.dismiss();addressChangeDialog=null
         clearTvPlaybackWait()
         clearTvRetry()
         clearListReturnProgress()
@@ -5022,6 +5180,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if(connectionRecoveryView!=null)return super.dispatchKeyEvent(event)
         if (tvFullscreenActive() && documentStartSupported && (!legacyTvWebView||tvPlayerBridgeReady)) {
             val key = when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "center"
